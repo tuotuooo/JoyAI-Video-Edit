@@ -21,6 +21,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+try:
+    import fused_kernels as _fk
+except Exception as _fk_exc:  # noqa: BLE001
+    _fk = None
+    print(f"[compat] fused_kernels unavailable: {_fk_exc!r}", flush=True)
+
 FP8_DTYPE = torch.float8_e4m3fn
 FP8_MAX = 448.0
 
@@ -59,11 +65,16 @@ def fused_layernorm_modulate(
     bias: Optional[torch.Tensor] = None,
     eps: float = 1e-6,
 ) -> torch.Tensor:
-    """LayerNorm(x) * (1 + scale) + shift using native fused kernels.
+    """LayerNorm(x) * (1 + scale) + shift using native kernels.
 
-    LayerNorm is the fused ATen kernel; the affine modulation is folded into a
-    single ``addcmul`` by broadcasting ``shift + ln * (1 + scale)``.
+    First tries the hand-written NVRTC single-pass kernel (one read + one
+    write, modulation broadcast per batch); falls back to F.layer_norm +
+    addcmul when shapes/dtypes are outside the specialised path.
     """
+    if _fk is not None:
+        out = _fk.fused_ln_mod_bf16(x, shift, scale, weight, bias, eps)
+        if out is not None:
+            return out
     D = x.shape[-1]
     ln = F.layer_norm(x, (D,), weight, bias, eps)
     if scale is None and shift is None:
@@ -96,6 +107,10 @@ def apply_rotary_emb(x: torch.Tensor, freqs_cis) -> torch.Tensor:
     rotation kernels. Used by the cached-KV read path (every layer, every
     denoise step) and by the CUDA-graph KV commit.
     """
+    if _fk is not None:
+        out = _fk.fused_rotate_bf16(x, freqs_cis)
+        if out is not None:
+            return out
     cos, sin = freqs_cis
     L, D = x.shape[1], x.shape[-1]
     cos = _squeeze_table(cos, L, D)
@@ -188,6 +203,12 @@ def fused_qk_norm_rope_3d(
     if q.dtype != torch.bfloat16:
         raise RuntimeError(f"fused_qk_norm_rope_3d requires bf16 q/k, got {q.dtype}")
 
+    if _fk is not None and _fk.fused_qk_norm_rope_bf16(
+        q, k, q_norm_weight, k_norm_weight, freqs_cis, eps
+    ):
+        # single warp-per-head kernel, in-place on the strided q/k views
+        return q, k
+
     cos, sin = _prep_rope_tables(freqs_cis, q.device, q.dtype)
     if cos.shape[-1] == D:
         # Full-width table (repeat_interleave): take one entry per pair.
@@ -272,6 +293,20 @@ class NativeFp8Linear(nn.Module):
         return y.reshape(*orig_shape[:-1], self.out_features)
 
 
+def fused_add_gate(
+    residual: torch.Tensor, x: torch.Tensor, gate: torch.Tensor
+) -> torch.Tensor:
+    """residual + x * gate, gate broadcast per token; fused single-pass kernel."""
+    g = gate
+    if g.dim() == 3 and g.shape[1] == 1:
+        g = g.squeeze(1)
+    if _fk is not None:
+        out = _fk.fused_add_gate_bf16(residual, x, g)
+        if out is not None:
+            return out
+    return torch.addcmul(residual, x, gate.unsqueeze(1))
+
+
 # --------------------------------------------------------------------------- #
 # Installation
 # --------------------------------------------------------------------------- #
@@ -290,6 +325,7 @@ def install() -> None:
     sfo.fused_layernorm_modulate = fused_layernorm_modulate
     sfo.fused_qk_norm_rope_3d = fused_qk_norm_rope_3d
     sfo.rmsnorm_qk_bf16 = rmsnorm_qk_bf16
+    sfo.fused_add_gate = fused_add_gate
 
     # module-level imports bypass sgl_fused_ops: patch every binding of apply_rotary_emb
     rope_mod.apply_rotary_emb = apply_rotary_emb

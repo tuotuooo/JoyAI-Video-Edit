@@ -106,6 +106,9 @@ class NvrtcModule:
         for a in args:
             if isinstance(a, torch.Tensor):
                 holders.append(ctypes.c_void_p(a.data_ptr()))
+            elif a is None:
+                # 8-byte null pointer for optional device buffers
+                holders.append(ctypes.c_void_p(0))
             elif isinstance(a, bool):
                 holders.append(ctypes.c_int(int(a)))
             elif isinstance(a, int):
