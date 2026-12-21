@@ -47,6 +47,9 @@ ENV = {
     # native_ops.py replaces the Python shim with fused ATen kernels
     "JOYOMNI_NATIVE_OPS": "1",
     "JOYOMNI_NATIVE_FP8": "1",
+    # hand-written CUDA kernels JIT-compiled through NVRTC (fused LN+modulate,
+    # QK-norm+RoPE, cached-KV RoPE, add-gate)
+    "JOYOMNI_NVRTC_KERNELS": "1",
     # cuDNN autotune for the causal VAE conv3d stack
     "JOYOMNI_CUDNN_BENCHMARK": "1",
 }

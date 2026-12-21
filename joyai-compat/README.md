@@ -2,18 +2,28 @@
 
 目标：让 JoyAI-Video-Edit 官方 pipeline 在 Windows ARM64 + CUDA 13.4（无 Triton / 无 nvcc）
 上跑起来，并尽量逼近本机硬件极限。
-做法是保留官方仓库不动，通过注入层提供三样东西：原生 ATen 算子（替代编译版 `joyomni_ops` 与纯 Python shim）、
-基于 cuBLASLt `torch._scaled_mm` 的 FP8 线性层、整 chunk CUDA Graph 重放。
+做法是保留官方仓库不动，通过注入层提供四样东西：原生 ATen 算子（替代编译版 `joyomni_ops` 与纯 Python shim）、
+基于 cuBLASLt `torch._scaled_mm` 的 FP8 线性层、整 chunk CUDA Graph 重放，以及用 NVRTC 在运行时 JIT
+编译的手写 CUDA C++ 融合内核（`fused_kernels.py`，不需要 nvcc / Triton / CUTLASS）。
 
 ## 当前状态（已验证）
 
-- `native_ops.py`：原生算子层。把官方 `joyomni_ops` 的 `rmsnorm`、`fused_norm_scale_shift`、
-  `fused_qk_norm_rope_3d_paired` 以及 `rope.py` 的 `apply_rotary_emb` 换成融合 ATen 内核
-  （`F.layer_norm`/`F.rms_norm` + `addcmul` + 预分配旋转写出，去掉 `torch.stack`），
-  并提供 `NativeFp8Linear`（cuBLASLt FP8，per-tensor 缩放，权重列主序）。
+- `native_ops.py`：原生算子层，负责把官方调用点接到 `fused_kernels.py` 的手写内核上；
+  提供 `NativeFp8Linear`（cuBLASLt FP8，per-tensor 缩放，权重列主序）。
+- `fused_kernels.py` + `nvrtc_rt.py`：手写 CUDA 内核层。直接用运行时自带的
+  `nvrtc64_130_0.dll` 编译 CUDA C++（compute_121），经 `nvcuda.dll` 在 PyTorch 当前 stream 上启动，
+  因此也能被 CUDA Graph 捕获。包含 4 个融合内核：
+  - `ln_mod_4096`：LayerNorm(D=4096) + affine + adaLN scale/shift 单遍完成，x 只读一次、y 只写一次，
+    16 个 bf16/线程常驻寄存器，modulation 按 batch 广播读取（不再 expand 成 [M,4096]）。
+  - `qk_norm_rope_128`：每 warp 一个 head 的 RMSNorm + 交错 3D RoPE（单内核完成，直接原地写回
+    `img_qkv` 的 strided q/k 视图，无需 `.contiguous()` 拷贝），并直接读取 fp32/bf16 的 cos/sin 原表，
+    省掉每层对旋转表的 slice+cast。
+  - `rope_128`：缓存 KV 路径的纯 RoPE 单内核（out-of-place）。
+  - `add_gate_bf16`：residual + x * gate 单内核（gate 按 batch 广播）。
+- `test_fused_kernels.py`：内核数值校验 + 微基准（与 ATen 链对比）。
 - `shim/joyomni_ops/__init__.py`：仍保留为兜底（`JOYOMNI_NATIVE_OPS=0` 时使用纯 PyTorch 版本）。
 - `run_joyai.py`：以调优后的默认配置启动官方服务（`JOYOMNI_FP8_IMG/TXT=1`、`JOYOMNI_CUDA_GRAPH=1`、
-  `JOYOMNI_NATIVE_OPS=1`、`JOYOMNI_NATIVE_FP8=1`、`JOYOMNI_CUDNN_BENCHMARK=1`），
+  `JOYOMNI_NATIVE_OPS=1`、`JOYOMNI_NATIVE_FP8=1`、`JOYOMNI_NVRTC_KERNELS=1`、`JOYOMNI_CUDNN_BENCHMARK=1`），
   并兼容 Python 3.14 的 argparse 严格百分号检查、Windows 无 uvloop、`torch.compile` 不可用的问题。
 - `bench.py`：端到端流式基准。生产者线程持续 `push_frame`，消费者 `wait_async_result` 按送达时间戳统计
   **真实送达帧率**，并打印每个 stage 的 profile。
@@ -31,7 +41,16 @@
 | + FP8 | + cuBLASLt FP8（img+txt） | 1.376 s | 0.130 s | 0.658 s | 1.467 s | 5.45 fps |
 | + CUDA Graph | 整 chunk 图重放 | ~1.25 s | 0.002 s | 0.658 s | 1.277 s | 6.26 fps |
 | + 算子微调 | LN 调制/RoPE/量化改写 | 1.199 s | 0.002 s | 0.740 s | 1.188 s | 6.74 fps |
-| **最终（持续流式压测）** | + cuDNN benchmark | 1.30 s | 0.002 s | 0.52 s | **1.24–1.33 s** | **6.4 fps** |
+| 持续流式压测（内核前） | + cuDNN benchmark | 1.30 s | 0.002 s | 0.52 s | **1.24–1.33 s** | **6.4 fps** |
+| **+ NVRTC 手写融合内核** | `ln_mod` + `qk_norm_rope` + `rope` + `add_gate` | **1.088 s** | 0.003 s | 0.54 s | **1.09–1.14 s** | **7.1 fps** |
+
+- NVRTC 内核版稳态窗口：17 chunk / 136 帧 / 19.09 s = 7.12 fps，稳定 chunk 间隔 1.09–1.14 s（中位 1.12 s）。
+  微基准：`ln_mod_4096` 比 `F.layer_norm+addcmul` 快 2.5–2.8×；`qk_norm_rope_128` 比 ATen 链快 15–30×
+  （0.34–0.39 ms → 0.023–0.026 ms/call）；`rope_128` 0.02–0.03 ms/call；`add_gate` 与 `torch.addcmul` 持平（~17 µs）。
+  数值：相对原实现 bf16 maxabs ≤0.125（1–2 ulp），cosine ≥0.999994。
+- **激进工作点实测（`--steps 1 --width 480 --height 288`）**：TRUE delivered **16.4 fps**，
+  chunk 周期中位 **0.55 s**（dit 0.54 s、vae_decode 0.336 s、vae_encode 0.205 s，CUDA Graph 静态缓冲 0.73 GiB）。
+  1 步推理 + 低分辨率的画质/漂移未做主观评估，仅作为吞吐上限参考。
 
 - 最终帧率来自 `bench.py` 的 20 chunk 稳态窗口（136 帧 / 21.15 s = 6.43 fps）；尾部 chunk 间隔 1.31–1.34 s ≈ 6.0 fps。
   持续压测下 VAE encode/decode/pseudo 与 DiT 争抢同一块 GPU，所以单看 DiT 的 0.93 s 偏乐观，1.25–1.33 s 才是可持续周期。
@@ -41,11 +60,14 @@
 
 ### 进一步提速的杠杆（2026-12-21 晚实测/验证）
 
-- `--num-inference-steps 1`：端到端实测 **9.5 fps**（chunk 周期 0.84–0.96 s，dit 0.93 s）；质量未做主观评估。
-- `JOYOMNI_FP8_STATIC=1`（去掉每层动态量化归约）：A/B 6.42 vs 6.84 fps，无收益，默认关闭。
-- 运行时可编译自定义 CUDA 内核：torch/lib 自带 `nvrtc64_130_0.dll`，`nvrtc_rt.py` 已验证可用
-  compute_121 编译、通过 nvcuda 驱动 API 在 PyTorch 当前 stream 上启动，结果与 torch 位级一致。
-  后续可把 `fused_qk_norm_rope_3d`、`fused_layernorm_modulate` 等 10 余个小内核融合成 1 个，预计再省 10–25% DiT 时间。
+- 手写 NVRTC 融合内核已落地（见上），这是目前兼容层内最大的单项收益：
+  dit_denoise 1.30 s → 1.088 s，端到端 6.4 → 7.1 fps（同 624×360 / 2 步）。
+- `--num-inference-steps 1` + 480×288：端到端实测 **16.4 fps**（见上表）；代价是画质与长时一致性未评估。
+- `JOYOMNI_FP8_STATIC=1`（去掉每层动态量化归约，改用单次饱和 cast）：微基准可省 ~50 ms/chunk，
+  但默认关闭（保守保留动态缩放，避免离群激活饱和；需要时可开）。`use_fast_accum=True` 实测无收益。
+- 下一个结构性机会（未做）：`run_store()` 每 chunk 还要跑一遍 img-only DiT forward 来写 KV，
+  在整 chunk 图中占 3 次 DiT forward 的 1/3；若允许用最后一步去噪的 K/V 近似（或蒸馏/跳过），
+  可将 DiT 时间再降约 20–25%，但会改变缓存语义，需要先做画质 A/B 再决定是否启用。
 - `torch._scaled_mm` 在本机拒绝 blockwise（MXFP8/NVFP4）缩放；SDPA 不支持 FP8；官方已把 DiT stream 设为最高优先级。
 - 基准方法注意：生产者需按真实采集节奏（`--push-fps 24`）推帧；无节流推帧会因 GIL 争用把结果送达时间戳打乱，虚高帧率。
 
@@ -56,8 +78,8 @@
   再加上 bf16 残留算子、KV cache 读写和激活，每步实际流量超过 40 GB，需要 > 300 GB/s，而本机实测有效内存带宽约 170 GB/s，
   bf16 GEMM 实测 70–81 TFLOPS、cuDNN SDPA 约 81 TFLOPS。
 - 此外每个 chunk 还要付 VAE encode（~0.34 s）+ decode（~0.4–0.5 s）+ pseudo encode，和 DiT 共用同一块 GPU。
-- 结论：30 FPS 在本机硬件上不可达（推理吞吐上限约 6–7 fps @ 624×360 / 2 步）；服务端 `--fps` 只是输出节奏与时间戳元数据，
-  不改变模型吞吐。想再快只能降分辨率/步数，或换更小的模型。
+- 结论：30 FPS 在本机硬件上不可达（推理吞吐上限约 7 fps @ 624×360 / 2 步；激进档 1 步 + 480×288 约 16 fps）；
+  服务端 `--fps` 只是输出节奏与时间戳元数据，不改变模型吞吐。想再快只能降分辨率/步数，或换更小的模型。
 
 ## 使用
 
@@ -89,6 +111,7 @@ JOYOMNI_CUDNN_BENCHMARK=1 C:/cuiarm/ComfyUI_windows_portable/python_embeded/pyth
 | 变量 | 默认 | 作用 |
 |---|---|---|
 | `JOYOMNI_NATIVE_OPS` | 1 | 原生 ATen 算子层 vs 纯 Python shim |
+| `JOYOMNI_NVRTC_KERNELS` | 1 | 启用 NVRTC 手写融合内核（0 回退到 ATen 链） |
 | `JOYOMNI_NATIVE_FP8` | 1 | `Fp8Linear` 走 cuBLASLt `torch._scaled_mm` |
 | `JOYOMNI_FP8_STATIC` | 0 | 1=跳过逐层动态量化/反量化缩放（实测无收益，默认关） |
 | `JOYOMNI_FP8_IMG` / `JOYOMNI_FP8_TXT` | 1 / 1 | 图像流 / 文本流 FP8 线性层 |

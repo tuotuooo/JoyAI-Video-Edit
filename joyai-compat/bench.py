@@ -138,6 +138,7 @@ def main() -> None:
     geometry_printed = False
     t_window_start = None
     chunks_window = 0
+    window_start_idx = None
     deadline = t_start + 600
     while time.time() < deadline:
         r = session.wait_async_result(timeout=0.5)
@@ -163,6 +164,7 @@ def main() -> None:
             )
         if len(results) == args.warmup_chunks:
             t_window_start = now
+            window_start_idx = len(arrivals) - 1
             chunks_window = 0
         elif len(results) > args.warmup_chunks:
             chunks_window += 1
@@ -199,6 +201,10 @@ def main() -> None:
         print(f"[bench] TRUE delivered fps = {chunks_window * ff / window:.2f} (chunk period {window / chunks_window:.3f} s)")
         periods = [round(b - a, 2) for a, b in zip(arrivals[-8:-1], arrivals[-7:])]
         print("[bench] recent chunk intervals_s =", periods)
+        if window_start_idx is not None and len(arrivals) > window_start_idx + 2:
+            all_p = [arrivals[i] - arrivals[i - 1] for i in range(window_start_idx + 1, len(arrivals))]
+            print(f"[bench] steady intervals: n={len(all_p)} min={min(all_p):.2f} "
+                  f"median={statistics.median(all_p):.2f} max={max(all_p):.2f}")
     else:
         print("[bench] warmup did not finish; no steady fps")
 
