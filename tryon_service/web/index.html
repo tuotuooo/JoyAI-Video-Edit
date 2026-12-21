@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>本地实时换装 / 换形象</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Microsoft YaHei", "Segoe UI", sans-serif;
+    background: #0d1117; color: #e6edf3; min-height: 100vh;
+    display: flex; flex-direction: column; align-items: center; padding: 20px;
+  }
+  h1 { font-size: 20px; font-weight: 600; margin-bottom: 4px; }
+  .sub { color: #8b949e; font-size: 13px; margin-bottom: 16px; text-align:center; }
+  .layout { display: flex; gap: 20px; flex-wrap: wrap; justify-content: center; align-items:flex-start; }
+  .video-wrap {
+    position: relative; background: #000; border-radius: 10px; overflow: hidden;
+    border: 1px solid #30363d; box-shadow: 0 8px 32px rgba(0,0,0,.5);
+  }
+  .video-wrap img { display: block; width: 880px; max-width: 94vw; }
+  .split-caption {
+    display:flex; justify-content:space-between; font-size:12px; color:#8b949e;
+    padding:6px 4px 0;
+  }
+  .split-caption span { flex:1; text-align:center; }
+  .split-caption span:first-child { border-right:1px solid #30363d; }
+  .panel {
+    background: #161b22; border: 1px solid #30363d; border-radius: 10px;
+    padding: 16px; width: 340px;
+  }
+  .panel h2 { font-size: 14px; color: #58a6ff; margin-bottom: 10px; }
+  .group { margin-bottom: 16px; }
+  .group label { display: block; font-size: 12px; color: #8b949e; margin-bottom: 8px; }
+  .btn {
+    display: inline-block; padding: 7px 11px; margin: 0 6px 7px 0;
+    background: #21262d; color: #e6edf3; border: 1px solid #30363d;
+    border-radius: 7px; cursor: pointer; font-size: 13px; transition: .15s;
+  }
+  .btn:hover { border-color: #58a6ff; background: #1c2733; }
+  .btn.active { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+  .gallery { display:grid; grid-template-columns: repeat(4, 1fr); gap:8px; }
+  .look-card {
+    position:relative; cursor:pointer; border:2px solid transparent; border-radius:8px;
+    background:#21262d; overflow:hidden; transition:.15s; aspect-ratio:1;
+  }
+  .look-card:hover { border-color:#58a6ff; }
+  .look-card.active { border-color:#1f6feb; box-shadow:0 0 0 2px #1f6feb55; }
+  .look-card img { width:100%; height:100%; object-fit:contain; background:#0d1117; }
+  .look-card .lbl {
+    position:absolute; bottom:0; left:0; right:0; font-size:10px; text-align:center;
+    background:rgba(0,0,0,.65); padding:2px 0;
+  }
+  .status {
+    font-size: 12px; line-height: 1.8; color: #8b949e;
+    border-top: 1px solid #30363d; padding-top: 10px;
+  }
+  .status b { color: #e6edf3; font-weight: 500; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+         background: #3fb950; margin-right: 6px; }
+  .dot.err { background: #f85149; }
+  .tip { font-size: 11px; color: #6e7681; margin-top: 6px; line-height: 1.5; }
+  .note { font-size:12px; color:#8b949e; margin-top:10px; text-align:center; }
+  .rule-box { background:#0d1117; border:1px solid #30363d; border-radius:8px; padding:10px; }
+  .rule-target { font-size:12px; color:#58a6ff; margin-bottom:8px; }
+  .rule-row { display:flex; align-items:center; justify-content:space-between; gap:10px; margin:9px 0; }
+  .rule-row .name { font-size:12px; color:#c9d1d9; }
+  .rule-row .desc { display:block; font-size:10px; color:#6e7681; margin-top:2px; }
+  .switch { position:relative; width:38px; height:21px; flex:0 0 auto; }
+  .switch input { opacity:0; width:0; height:0; }
+  .slider { position:absolute; inset:0; background:#30363d; border-radius:21px; cursor:pointer; transition:.2s; }
+  .slider:before { content:""; position:absolute; width:15px; height:15px; left:3px; top:3px;
+                   background:#8b949e; border-radius:50%; transition:.2s; }
+  .switch input:checked + .slider { background:#1f6feb; }
+  .switch input:checked + .slider:before { transform:translateX(17px); background:#fff; }
+  .keep-list { display:flex; flex-wrap:wrap; gap:5px; margin:10px 0 8px; }
+  .keep-list span { font-size:10px; color:#3fb950; background:#12261c;
+                    border:1px solid #238636; border-radius:10px; padding:2px 7px; }
+  .clause { width:100%; min-height:62px; resize:none; background:#0d1117; color:#c9d1d9;
+            border:1px solid #30363d; border-radius:6px; padding:8px; font-size:11px; line-height:1.6; }
+</style>
+</head>
+<body>
+  <h1>本地实时换装 / 换形象</h1>
+  <div class="sub">左侧原始画面 · 右侧实时效果 · 数据不出本机</div>
+
+  <div class="layout">
+    <div>
+      <div class="video-wrap">
+        <img id="feed" src="/video/compare" alt="摄像头分屏画面">
+      </div>
+      <div class="split-caption">
+        <span>原始画面 ORIGINAL</span>
+        <span>实时效果 <b id="cap-mode">换装</b></span>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="group">
+        <h2>模式</h2>
+        <button class="btn mode" data-mode="换装">换装</button>
+        <button class="btn mode" data-mode="换形象">换形象</button>
+        <button class="btn mode" data-mode="骨架">骨架动捕</button>
+        <button class="btn mode" data-mode="原图">原图</button>
+      </div>
+
+      <div class="group" id="garment-group">
+        <label>选择服装</label>
+        <div id="garments"></div>
+        <div class="tip">可从 assets/garments 添加自己的 PNG/JPG 服装图(用英文文件名)</div>
+      </div>
+
+      <div class="group" id="rule-group">
+        <h2>JoyAI 换装约束</h2>
+        <div class="rule-box">
+          <div class="rule-target" id="rule-target">当前编辑对象：-</div>
+          <div class="rule-row">
+            <div class="name">只改当前服装<span class="desc">锁定脸 / 背景 / 其他衣物 / 配饰</span></div>
+            <label class="switch"><input type="checkbox" id="c-lock" checked><span class="slider"></span></label>
+          </div>
+          <div class="rule-row">
+            <div class="name">随动作自然形变<span class="desc">跟随肩 / 髋关键点贴合</span></div>
+            <label class="switch"><input type="checkbox" id="c-deform" checked><span class="slider"></span></label>
+          </div>
+          <div class="rule-row">
+            <div class="name">显示关键点（调试）<span class="desc">默认关闭，保留原始构图</span></div>
+            <label class="switch"><input type="checkbox" id="c-keys"><span class="slider"></span></label>
+          </div>
+          <div class="keep-list" id="keep-list"></div>
+          <textarea id="clause" class="clause" readonly></textarea>
+          <div class="tip">范围控制取自 JoyAI RV2V 提示词规则；本机用姿态遮罩实现，不依赖生成模型。</div>
+        </div>
+      </div>
+
+      <div class="group" id="look-group" style="display:none">
+        <label>选择形象（点选即换脸）</label>
+        <div class="gallery" id="gallery"></div>
+        <div class="tip">图片来自 DiceBear 免费图库(CC0)。可把自己图片(英文名)放进 assets/looks</div>
+      </div>
+
+      <div class="status">
+        <div><span class="dot" id="dot"></span>状态: <b id="s-running">连接中...</b></div>
+        <div>检测后端: <b id="s-backend">-</b> · 帧率: <b id="s-fps">-</b></div>
+        <div>分辨率: <b id="s-res">-</b> · 人脸: <b id="s-faces">0</b> · 姿态: <b id="s-body">否</b></div>
+        <div id="s-error" style="color:#f85149"></div>
+      </div>
+    </div>
+  </div>
+  <div class="note">提示：分屏画面每侧 640×360；换脸需正对摄像头、光线充足效果更佳</div>
+
+<script>
+const feed = document.getElementById('feed');
+let currentMode = '换装';
+
+async function api(path, opts) { const r = await fetch(path, opts); return r.json(); }
+function post(path) { return api(path, {method: 'POST'}); }
+
+const cLock = document.getElementById('c-lock');
+const cDeform = document.getElementById('c-deform');
+const cKeys = document.getElementById('c-keys');
+
+function renderConstraints(c) {
+  if (!c) return;
+  cLock.checked = !!c.lock_scope;
+  cDeform.checked = !!c.deform;
+  cKeys.checked = !!c.show_keys;
+  document.getElementById('rule-target').textContent = '当前编辑对象：' + (c.target || '-');
+  document.getElementById('keep-list').innerHTML = (c.keep || []).map(x => '<span>' + x + '</span>').join('');
+  document.getElementById('clause').value = c.clause || '';
+}
+
+async function applyConstraints() {
+  const payload = { lock_scope: cLock.checked, deform: cDeform.checked, show_keys: cKeys.checked };
+  const c = await api('/api/constraints', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload)
+  });
+  renderConstraints(c);
+}
+[cLock, cDeform, cKeys].forEach(el => el.addEventListener('change', applyConstraints));
+
+function renderButtons(container, items, active, onPick, isFile) {
+  container.innerHTML = '';
+  items.forEach(name => {
+    const b = document.createElement('button');
+    b.className = 'btn' + (name === active ? ' active' : '');
+    b.textContent = isFile && name.startsWith('file:') ? name.slice(5) : name;
+    b.onclick = () => onPick(name);
+    container.appendChild(b);
+  });
+}
+
+function renderGallery(images, activeId) {
+  const g = document.getElementById('gallery');
+  g.innerHTML = '';
+  images.forEach(it => {
+    const card = document.createElement('div');
+    card.className = 'look-card' + ('img:'+it.id === activeId ? ' active' : '');
+    const img = document.createElement('img');
+    img.src = '/api/look-images/' + encodeURIComponent(it.id) + '/thumb';
+    img.alt = it.label;
+    const lbl = document.createElement('div');
+    lbl.className = 'lbl'; lbl.textContent = it.label;
+    card.appendChild(img); card.appendChild(lbl);
+    card.onclick = async () => {
+      await post('/api/look/' + encodeURIComponent('img:' + it.id));
+      setMode('换形象'); loadStatus();
+    };
+    g.appendChild(card);
+  });
+}
+
+async function loadLists(status) {
+  const g = await api('/api/garments');
+  const l = await api('/api/looks');
+  renderButtons(document.getElementById('garments'), g.items, status.garment,
+    async name => { await post('/api/garment/' + encodeURIComponent(name)); setMode('换装'); loadStatus(); }, true);
+  renderGallery(l.images || [], status.look);
+}
+
+function setMode(mode) {
+  currentMode = mode;
+  document.querySelectorAll('.mode').forEach(b => b.classList.toggle('active', b.dataset.mode === mode));
+  document.getElementById('garment-group').style.display = mode === '换装' ? '' : 'none';
+  document.getElementById('rule-group').style.display = mode === '换装' ? '' : 'none';
+  document.getElementById('look-group').style.display = mode === '换形象' ? '' : 'none';
+  document.getElementById('cap-mode').textContent = mode;
+  post('/api/mode/' + encodeURIComponent(mode));
+}
+
+document.querySelectorAll('.mode').forEach(b => b.onclick = () => setMode(b.dataset.mode));
+
+async function loadStatus() {
+  try {
+    const s = await api('/api/status');
+    document.getElementById('s-running').textContent = s.error ? '异常' : (s.running ? '运行中' : '启动中');
+    document.getElementById('dot').classList.toggle('err', !!s.error);
+    document.getElementById('s-backend').textContent = s.backend;
+    document.getElementById('s-fps').textContent = s.fps;
+    document.getElementById('s-res').textContent = s.resolution;
+    document.getElementById('s-faces').textContent = s.faces;
+    document.getElementById('s-body').textContent = s.pose_detected ? '是' : '否';
+    document.getElementById('s-error').textContent = s.error || '';
+    renderConstraints(s.constraints);
+    setMode(s.mode);
+    await loadLists(s);
+  } catch(e) {}
+}
+
+setInterval(loadStatus, 2500);
+loadStatus();
+</script>
+</body>
+</html>

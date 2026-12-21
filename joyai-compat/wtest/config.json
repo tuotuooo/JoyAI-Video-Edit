@@ -1,0 +1,9 @@
+{
+  "model_name": "JoyAI-Video-Edit",
+  "model_type": "joyai_video_edit",
+  "architecture": "autoregressive_diffusion",
+  "task": "video-to-video",
+  "description": "Real-Time Open-Ended Video Editing with Autoregressive Diffusion",
+  "resolution": "720x1248",
+  "streaming": true
+}

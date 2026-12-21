@@ -1,0 +1,30 @@
+# --- large binaries / models / runtime downloads ---
+joyai-compat/*.7z
+joyai-compat/*.exe
+joyai-compat/runtime/
+joyai-research/repo/deploy/deps/
+tryon_service/models/*.onnx
+
+# downloaded preset reference images (reproducible via joyai-compat/download_refs.py)
+joyai-research/repo/deploy/rv2v_reference/
+
+# --- caches / logs / build products ---
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.tmp
+.pytest_cache/
+/mnt/
+/dist/
+/target/
+
+# --- IDE / OS ---
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# --- local workbuddy scratch (keep memory notes only) ---
+.workbuddy/*
+!.workbuddy/memory/
