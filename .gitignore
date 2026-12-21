@@ -28,3 +28,4 @@ Thumbs.db
 # --- local workbuddy scratch (keep memory notes only) ---
 .workbuddy/*
 !.workbuddy/memory/
+/backup-joyai.git/
