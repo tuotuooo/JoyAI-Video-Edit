@@ -992,7 +992,12 @@ class JoyOmniV2VStreamingSession:
     ) -> torch.Tensor:
         profile["graph_path"] = 1
         if self._static_text_steps is not None:
-            runner.load_static_txt_kv(self._static_text_steps, id(self._static_text_steps))
+            # Include the session serial: a new session always gets a fresh
+            # list object, and CPython may reuse a freed list's id().
+            runner.load_static_txt_kv(
+                self._static_text_steps,
+                (self._session_serial, id(self._static_text_steps)),
+            )
         runner.in_ref_latent.copy_(ref_chunk_latent.to(self.target_dtype))
         started = self._timer_start(self.device)
         runner.in_noise.copy_(current_chunk_latents.to(self.target_dtype))
@@ -1116,6 +1121,16 @@ class JoyOmniV2VStreamingSession:
         )
         last_step_idx = len(timesteps_for_chunk) - 1
         chunk_tokens = self.latent_h * self.latent_w * self.chunk_size
+        # First-chunk static-text: chunk 0 runs the full dynamic txt stream once
+        # and captures the real per-layer txt K/V; later chunks freeze that cache
+        # instead of the prompt-only zero-order cache.  Only chunk 0 pays.
+        capture_first = bool(
+            self._static_text_steps is not None
+            and chunk_idx == 0
+            and _static_text_mod is not None
+            and _static_text_mod.first_chunk_capture_enabled()
+        )
+        captured_steps: list = []
 
         def _approx_kv_writer(layer_idx, key, value):
             # Drop any reference-image tokens appended after this chunk's tokens.
@@ -1141,8 +1156,10 @@ class JoyOmniV2VStreamingSession:
                     writer_active = approx_store and step_idx == last_step_idx
                     if writer_active:
                         self.pipeline.transformer._graph_kv_writer = _approx_kv_writer
-                    _static_on = self._static_text_steps is not None
-                    if _static_on:
+                    _static_on = self._static_text_steps is not None and not capture_first
+                    if capture_first:
+                        _static_text_mod.reset_txt_capture(self.pipeline.transformer)
+                    elif _static_on:
                         _static_text_mod.set_static_text_step(
                             self.pipeline.transformer, self._static_text_steps[step_idx]
                         )
@@ -1170,6 +1187,10 @@ class JoyOmniV2VStreamingSession:
                     finally:
                         if writer_active:
                             self.pipeline.transformer._graph_kv_writer = None
+                        if capture_first:
+                            _cap_kv = _static_text_mod.collect_txt_capture(self.pipeline.transformer)
+                            if _cap_kv is not None:
+                                captured_steps.append(_cap_kv)
                         if _static_on:
                             _static_text_mod.set_static_text_step(self.pipeline.transformer, None)
                     self._timer_record(profile, "dit_forward_cond_s", started)
@@ -1182,6 +1203,24 @@ class JoyOmniV2VStreamingSession:
                     return_dict=False,
                 )[0]
 
+        if capture_first:
+            if len(captured_steps) == len(timesteps_for_chunk):
+                self._static_text_steps = captured_steps
+                self.pipeline.transformer._static_txt_kv_steps = captured_steps
+                _cap0 = captured_steps[0][0]
+                print(
+                    f"#####[STATIC-TEXT] captured real txt KV from chunk0: "
+                    f"steps={len(captured_steps)} layers={len(captured_steps[0])} "
+                    f"shape={tuple(_cap0[0].shape)} "
+                    f"({sum(t.numel() * t.element_size() for s in captured_steps for kv in s for t in kv) / 2**20:.0f} MiB)",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"#####[STATIC-TEXT] chunk0 txt KV capture incomplete "
+                    f"({len(captured_steps)}/{len(timesteps_for_chunk)}), keeping existing cache",
+                    flush=True,
+                )
         keep_before_store = {self.pipeline._kv_cache_memory_id("clean", cid) for cid in history_chunk_ids}
         if approx_store:
             # active chunk's KV was already written by the last denoise pass
@@ -1862,12 +1901,15 @@ class JoyOmniV2VStreamingSession:
         _vc.maybe_setup_encode(pseudo_vae)
         prev_pixels = _vc.prep_input(prev_pixels)
         vae_ctx = _autocast_ctx(pseudo_device_type, self.vae_dtype, self.vae_autocast_enabled)
+        started = self._timer_start(pseudo_device)
         with vae_ctx:
             pseudo_enc = pseudo_vae.encode(prev_pixels)
             if hasattr(pseudo_enc, "latent_dist"):
                 pseudo_latent = pseudo_enc.latent_dist.sample()
             else:
                 pseudo_latent = pseudo_enc
+        if profile is not None:
+            self._timer_record(profile, "pseudo_encode_s", started)
         self._set_debug_state("postprocess", "store_pseudo_latent", chunk_idx)
         self._store_decode_pseudo_latent(chunk_idx + 1, pseudo_latent)
         del prev_pixels, pseudo_enc, pseudo_latent

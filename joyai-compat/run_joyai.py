@@ -3,11 +3,12 @@
 Usage:
   python run_joyai.py [extra JoyAI args]
 
-Defaults select the tuned fast profile: native ATen operator layer (replacing the
-compiled joyomni_ops + pure-Python shim), hand-written NVRTC fused CUDA kernels,
-FP8 image/text linear layers via cuBLASLt (torch._scaled_mm), whole-chunk CUDA
-Graph replay, cuDNN autotune for the VAE conv3d stack, static text-stream KV
-caching, 1-step inference with approximate KV store, and no prompt enhancement.
+Defaults select the tuned quality-first profile: native ATen operator layer
+(replacing the compiled joyomni_ops + pure-Python shim), hand-written NVRTC
+fused CUDA kernels, FP8 image/text linear layers via cuBLASLt
+(torch._scaled_mm), whole-chunk CUDA Graph replay, cuDNN autotune for the VAE
+conv3d stack, 2-step inference with exact clean-KV store, static text-stream
+KV caching seeded from the real chunk-0 text pass, and no prompt enhancement.
 The operator layer is injected via PYTHONPATH before imports.
 """
 
@@ -56,22 +57,26 @@ ENV = {
     "JOYOMNI_NVRTC_KERNELS": "1",
     # cuDNN autotune for the causal VAE conv3d stack
     "JOYOMNI_CUDNN_BENCHMARK": "1",
-    # breakthrough throughput preset (approximate, see README):
-    # - static text stream: cache per-timestep txt K/V once per session and skip
-    #   the whole txt branch in every denoise forward
-    # - 1-step inference reuses the last (only) denoise pass K/V for the clean
-    #   KV store instead of a separate img-only store forward
+    # quality-first preset at a smaller working resolution (see README):
+    # - static text stream: chunk 0 runs the full dynamic txt branch once and its
+    #   real per-layer txt K/V is frozen for every later chunk (pure prompt-only
+    #   zero-order cache makes the edit instruction ineffective -> mode=first)
+    # - 2 denoise steps + exact clean-KV store (no approximate store: at 2 steps
+    #   the last-step K/V is still noisy and visibly degrades the output)
+    # - static FP8: single saturating cast, 42 dB vs dynamic, slightly faster
     "JOYOMNI_STATIC_TEXT": "1",
-    "JOYOMNI_KVSTORE_APPROX": "1",
-    "JOYOMNI_KVSTORE_APPROX_1STEP": "1",
+    "JOYOMNI_STATIC_TEXT_MODE": "first",
+    "JOYOMNI_KVSTORE_APPROX": "0",
+    "JOYOMNI_KVSTORE_APPROX_1STEP": "0",
 }
 
 DEFAULT_ARGS = [
     "--port", "8081",
-    # 384x216 (16:9, 144 img tokens) + 1 denoise step -> ~34 fps streaming
-    "--width", "384",
-    "--height", "216",
-    "--num-inference-steps", "1",
+    # 288x168 (56% of the old 384x216 area) + 2 steps + exact KV store
+    # -> ~27 fps effective at ~0.30 s/chunk
+    "--width", "288",
+    "--height", "168",
+    "--num-inference-steps", "2",
     "--fps", "30",
     "--device", "cuda:0",
     "--vae-encode-device", "cuda:0",
@@ -145,7 +150,7 @@ def main() -> None:
     args = DEFAULT_ARGS + extra
     sys.argv = [str(ENTRY)] + args
     print("[compat] fast profile: native ATen ops + FP8 linear + CUDA Graph + NVRTC kernels")
-    print("[compat] breakthrough preset: static text KV + 1-step + approx KV store + static FP8, 384x216 @30fps")
+    print("[compat] quality preset: first-capture static text KV + 2-step + exact KV store + static FP8, 288x168 @30fps")
     print(f"[compat] launch: {ENTRY} {' '.join(args)}")
     runpy.run_path(str(ENTRY), run_name="__main__")
 

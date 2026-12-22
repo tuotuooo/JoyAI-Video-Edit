@@ -5,8 +5,15 @@ txt branch costs roughly half of every denoise forward.  Here the txt K/V of
 each layer is computed ONCE per (timestep, prompt) from the prompt embeddings
 (without letting the txt stream be updated by attention), cached, and every
 denoise forward then skips the whole txt stream and simply appends the cached
-txt keys/values to the attention keys.  Exact-equivalent when the txt hidden
-states were static; in practice it freezes text self-adaptation to the video.
+txt keys/values to the attention keys.
+
+Two modes (``JOYOMNI_STATIC_TEXT_MODE``):
+- ``first`` (default): chunk 0 runs the full dynamic txt stream once and the
+  *real* per-layer txt K/V of that pass is frozen for every later chunk.  The
+  txt branch is still skipped afterwards, but the edit instruction survives.
+- ``zero``: build the cache from the prompt embeddings alone (txt hidden states
+  never attend to the video).  Cheapest, but the model effectively ignores the
+  instruction / reference identity.
 
 Used by ``xvideo.serving.joyomni_streaming`` and ``graph_runner`` when the env
 switch is on.  Falls back cleanly (returns None) if anything is unavailable.
@@ -22,6 +29,49 @@ import torch
 
 def static_text_enabled() -> bool:
     return os.environ.get("JOYOMNI_STATIC_TEXT", "0").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def static_text_mode() -> str:
+    """first (default): capture real txt K/V from chunk 0 and freeze it.
+
+    zero: prompt-only zero-order txt K/V (cheap, but the edit instruction is
+    effectively lost: output stays close to the unedited source).
+    """
+    return os.environ.get("JOYOMNI_STATIC_TEXT_MODE", "first").strip().lower()
+
+
+def first_chunk_capture_enabled() -> bool:
+    return static_text_mode() in {"first", "chunk0", "capture", "real"}
+
+
+@torch.no_grad()
+def clear_txt_capture(transformer) -> None:
+    for block in transformer.double_blocks:
+        block._txt_kv_capture = None
+
+
+@torch.no_grad()
+def reset_txt_capture(transformer) -> None:
+    """Arm the per-block capture lists for one full (non-skip) DiT forward."""
+    for block in transformer.double_blocks:
+        block._txt_kv_capture = []
+
+
+@torch.no_grad()
+def collect_txt_capture(transformer) -> list[tuple[torch.Tensor, torch.Tensor]] | None:
+    """Disarm capture and return per-layer (txt_k, txt_v) from the last forward."""
+    layer_kv: list[tuple[torch.Tensor, torch.Tensor]] = []
+    ok = True
+    for block in transformer.double_blocks:
+        cap = getattr(block, "_txt_kv_capture", None)
+        block._txt_kv_capture = None
+        if not cap:
+            ok = False
+            continue
+        k, v = cap[-1]
+        layer_kv.append((k.contiguous(), v.contiguous()))
+    return layer_kv if ok and layer_kv else None
+
 
 
 @torch.no_grad()

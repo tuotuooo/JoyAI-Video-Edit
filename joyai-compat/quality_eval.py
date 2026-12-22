@@ -6,6 +6,11 @@ saves every output JPEG frame and compares each candidate against a reference
 config (resizing when resolutions differ): PSNR / mean abs diff / sharpness.
 
 Config keys: name, w, h, steps, prompt_tokens, approx, approx1, static_text
+
+Optional realistic RV2V mode (closer to how the UI is used):
+  --ref-ip <name>    reference image id under deploy/rv2v_reference/ip (or path)
+  --source-ip <name> build moving 624x360 source frames from an image (or path)
+  --prompt <text>    prompt sent to the session
 """
 
 from __future__ import annotations
@@ -13,6 +18,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import math
 import os
 import statistics
 import sys
@@ -78,11 +84,42 @@ def sharpness(arr: np.ndarray) -> float:
     return float((gx + gy) / 2.0)
 
 
-def run_config(runtime, cfg: dict, src_frames: list[Image.Image], out_root: Path) -> dict:
+def make_motion_frames(image_path: Path, width: int = 624, height: int = 360, count: int = 120) -> list[Image.Image]:
+    """Deterministic camera-like pan/zoom over a still image (natural content)."""
+    src = Image.open(image_path).convert("RGB")
+    frames: list[Image.Image] = []
+    # work at 2x target so that zoom >= 1.0 always has pixels to crop from
+    big = src.resize((width * 2, int(round(src.height * (width * 2) / src.width))), Image.LANCZOS)
+    bw, bh = big.size
+    for i in range(count):
+        t = i * 0.15
+        zoom = 1.55 - 0.35 * (0.5 + 0.5 * math.sin(t * 0.6))
+        cw = int(width * zoom)
+        ch = int(height * zoom)
+        cw = min(cw, bw)
+        ch = min(ch, bh)
+        cx = (bw - cw) * (0.5 + 0.25 * math.sin(t * 0.9))
+        cy = (bh - ch) * (0.5 + 0.25 * math.cos(t * 0.7))
+        box = (int(cx), int(cy), int(cx) + cw, int(cy) + ch)
+        f = big.crop(box).resize((width, height), Image.LANCZOS)
+        frames.append(f)
+    return frames
+
+
+def resolve_ref(str_value: str) -> Path:
+    p = Path(str_value)
+    if p.is_file():
+        return p
+    return HERE.parent / "joyai-research" / "repo" / "deploy" / "rv2v_reference" / "ip" / f"{str_value}.png"
+
+
+def run_config(runtime, cfg: dict, src_frames: list[Image.Image], out_root: Path,
+               *, ref_image: Image.Image | None = None, prompt: str = PROMPT) -> dict:
     os.environ["JOYOMNI_KVSTORE_APPROX"] = str(int(cfg.get("approx", 0)))
     os.environ["JOYOMNI_KVSTORE_APPROX_1STEP"] = str(int(cfg.get("approx1", 0)))
     os.environ["JOYOMNI_PROMPT_MAX_TOKENS"] = str(int(cfg.get("prompt_tokens", 0)))
     os.environ["JOYOMNI_STATIC_TEXT"] = str(int(cfg.get("static_text", 0)))
+    os.environ["JOYOMNI_STATIC_TEXT_MODE"] = str(cfg.get("static_mode", "zero"))
     w, h, steps = int(cfg["w"]), int(cfg["h"]), int(cfg["steps"])
     chunks = int(cfg.get("chunks", 8))
     name = cfg["name"]
@@ -92,7 +129,11 @@ def run_config(runtime, cfg: dict, src_frames: list[Image.Image], out_root: Path
     settings = StreamingSettings(height=h, width=w, num_inference_steps=steps, seed=42,
                                  max_temporal_ids=8, profile_timings=True)
     t0 = time.time()
-    session = runtime.create_v2v_session(prompt=PROMPT, settings=settings)
+    session = runtime.create_v2v_session(prompt=prompt, settings=settings, ref_image=ref_image)
+    # VAE latent sampling uses the global RNG -> pin it so configs are comparable
+    torch.manual_seed(1234)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(1234)
     local = out_root / name
     local.mkdir(parents=True, exist_ok=True)
     profile_rows = []
@@ -190,6 +231,9 @@ def main() -> None:
     ap.add_argument("--out", default=str(HERE / "qe_out"))
     ap.add_argument("--ref", default="")
     ap.add_argument("--no-run", action="store_true")
+    ap.add_argument("--ref-ip", default="", help="reference image id/path for RV2V sessions")
+    ap.add_argument("--source-ip", default="", help="build moving source frames from this image id/path")
+    ap.add_argument("--prompt", default=PROMPT)
     args = ap.parse_args()
     configs = json.loads(args.configs)
     out_root = Path(args.out)
@@ -211,11 +255,16 @@ def main() -> None:
         warmup_height=int(configs[0]["h"]), warmup_width=int(configs[0]["w"]),
     )
     print(f"[qe] load_s={time.time() - t0:.1f}", flush=True)
-    src_frames = make_frames(624, 360)
+    ref_image = Image.open(resolve_ref(args.ref_ip)).convert("RGB") if args.ref_ip else None
+    if args.source_ip:
+        src_frames = make_motion_frames(resolve_ref(args.source_ip))
+    else:
+        src_frames = make_frames(624, 360)
     summary = []
     for cfg in configs:
         try:
-            summary.append(run_config(runtime, cfg, src_frames, out_root))
+            summary.append(run_config(runtime, cfg, src_frames, out_root,
+                                      ref_image=ref_image, prompt=args.prompt))
         except BaseException as exc:  # noqa: BLE001
             import traceback
             traceback.print_exc()

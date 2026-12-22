@@ -395,6 +395,12 @@ class MMDoubleStreamBlock(nn.Module):
             txt_q, txt_k, txt_v = _tv[:, :, 0], _tv[:, :, 1], _tv[:, :, 2]
             txt_q = self.txt_attn_q_norm(txt_q).to(txt_v.dtype)
             txt_k = self.txt_attn_k_norm(txt_k).to(txt_v.dtype)
+            # First-chunk static-text capture: record the *real* per-layer txt
+            # K/V (txt hidden already updated by the previous layers' joint
+            # attention) so later chunks can freeze a realistic cache.
+            _cap = getattr(self, "_txt_kv_capture", None)
+            if _cap is not None:
+                _cap.append((txt_k.detach().clone(), txt_v.detach().clone()))
 
         if skip_text_stream:
             q = img_q
