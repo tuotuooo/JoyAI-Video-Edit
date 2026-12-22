@@ -37,8 +37,9 @@
   `JOYOMNI_STATIC_TEXT_MODE=first`、`JOYOMNI_KVSTORE_APPROX=0`、
   `JOYOMNI_VAE_PRECISION=fp16`、`JOYOMNI_VAE_GRAPH=1`、`JOYOMNI_VAE_FUSED_NORM=1`、`JOYOMNI_FUSED_KV=1`、
   `JOYOMNI_UI_UPLINK_QUALITY=0.92`、`JOYOMNI_POST_SCALE=2`、`JOYOMNI_POST_USM=70`、`JOYOMNI_POST_USM2=35`、
-  `JOYOMNI_POST_TILE_HI=3.2`、`JOYOMNI_POST_TILE_LO=0`、`JOYOMNI_POST_TILE_BLOCKS=12`（12×12 分块自适应增益，
-  `HI=0` 一键退回全局 USM）；
+  `JOYOMNI_POST_TILE_HI=6`、`JOYOMNI_POST_TILE_LO=0`、`JOYOMNI_POST_TILE_BLOCKS=12`、
+  `JOYOMNI_POST_CAS=1`、`JOYOMNI_POST_CAS_K=6`（12×12 分块自适应增益 + 3×3 局部对比度门控，
+  `JOYOMNI_POST_CAS=0` 退回纯分块增益，`JOYOMNI_POST_TILE_HI=0` 一键退回全局 USM）；
   启动日志会打印 `img=fp8 (40/40), txt=fp8 (40/40)`、`STATIC-TEXT cached txt KV ...`
   （chunk 0 结束后还有 `STATIC-TEXT captured real txt KV from chunk0: ...`）、
   `#####[GRAPH] captured whole-chunk graph ... (approx_kvstore=0, fused_kv=1)`。
@@ -355,6 +356,52 @@ hi≤1.6 全部**更软**：离线实验是在已锐化成片上叠增强，服�
 平坦区噪声与基线持平且无过冲；`t32b8` 更锐但平坦噪声已超基线，留作更激进档。
 已写入 `run_joyai.py` 的 ENV 默认（可 `JOYOMNI_POST_TILE_HI=0` 一键退回全局 USM）。
 
+### 第 25 轮：路径 1（3 步近似 KV）负结果 + 路径 2（CAS 局部对比度门控）
+
+**路径 1：3 步 + `JOYOMNI_KVSTORE_APPROX=1` 不同前向数，实测是负结果。**
+`path_ab.py` 单次加载 4 档确定性 A/B（360×192 / 5 chunk / q60），结果与目视拼图 `path1_montage.png` /
+`path1_zoom.png` 一致：模型是 **2 步蒸馏**的，加到 3 步会走出训练分布——参考图花纹糊到脸上、
+出现明显色块伪影，而非增加真实细节。
+
+| 配置 | lap_var | sharpness | 平坦噪声 | vs 2 步 PSNR | 稳态 chunk / dit | 目视 |
+|---|---|---|---|---|---|---|
+| **s2_exact（默认）** | 111.3 | 6.845 | **1.026** | — | 0.35 s / 0.224 s | 人物结构正确 |
+| s3_approx（approx=1） | 131.7 | 8.109 | 1.292 | 11.29 dB | 0.54 s / 0.37 s | 花纹糊脸、色块伪影 |
+| s3_exact | 113.7 | 7.451 | 1.209 | 11.44 dB | 0.56 s / 0.40 s | 花纹糊脸 |
+
+近似 KV 会同时关闭 `fused_kv`（`graph_runner.py`），恢复每层两次 `torch.cat`，因此 DiT 从 0.224 s
+涨到 ~0.37 s/chunk（+65%，预估 live ~15 fps），既掉帧又崩画质。**生产默认不动。**
+
+**路径 2：12×12 块增益之上加 3×3 局部动态范围门控**（`JOYOMNI_POST_CAS` / `JOYOMNI_POST_CAS_K`，
+默认关、逐位等同现状）。块增益是粗粒度的，块内平坦处仍会被增强；CAS 门 `rng/(rng+K/255)` 在
+0–255 灰度动态范围下对平坦区/边缘的选择性约 9:1（K=6：0.091 vs 0.841），所以需同步调高 `tile_hi`
+维持边缘锐度。`freq_eval.py` 基于 `raw_s2` 未后处理帧离线扫 18 档（12 帧，CPU）：
+
+| 配置 | lap_var | sharpness | 平坦噪声 | p90 梯度 | vs base |
+|---|---|---|---|---|---|
+| base_t32（当前默认） | 78.0 | 8.465 | 1.247 | 29.645 | — |
+| cas6_hi6 | 122.4 | 8.907 | 1.137 | 33.075 | lap +57%, noise -8.8% |
+| cas10_hi6 | 112.9 | 8.607 | **1.089** | 32.298 | lap +45%, noise -12.7% |
+| **cas10_hi10** | **203.2** | **9.761** | 1.161 | 37.614 | lap +160%, noise -6.9% |
+| cas6_hi10 | 222.9 | 10.234 | 1.241 | 38.832 | lap +186%, noise -0.4% |
+
+服务端确定性定参（`tile_sweep.py` 单次加载 7m18s、5 档、基线 = 当前生产 `HI=3.2` 无 CAS，
+均 q60 / 32–33 帧）与目视拼图 `cas_montage.png` / `cas_zoom.png`：
+
+| 配置 | lap_var | sharpness | 平坦噪声 | p90 梯度 | 过冲 | vs base PSNR |
+|---|---|---|---|---|---|---|
+| base（HI=3.2, CAS 关） | 111.1 | 6.819 | 1.020 | 27.087 | 0 | — |
+| c4_hi6（K=4, HI=6） | 224.0 | 7.139 | 1.013 | 29.073 | 0 | 37.24 dB |
+| **c6_hi6（K=6, HI=6，选为默认）** | **206.5** | **7.072** | **1.007** | **28.474** | **0** | **37.60 dB** |
+| c10_hi10（K=10, HI=10） | 463.3 | 7.523 | 1.034 | 31.573 | 0 | 33.14 dB |
+| c6_hi10（K=6, HI=10） | 565.9 | 8.045 | 1.093 | 34.169 | 0 | 31.74 dB |
+
+选 `c6_hi6`：锐度 +86%（相对全局 USM 基线 +181%），平坦区噪声反而低于基线（1.020→1.007，
+相对全局 USM 1.033 更低），PSNR 37.6 dB 内容几乎不变、过冲 0、目视刺绣纹理/眉毛/衣领明显更利落且无光晕。
+更激进的 `c10_hi10` 虽锐到 463.3，但平坦噪声回升且内容漂移增至 33.1 dB，留作可选档。
+已写入 `run_joyai.py` 默认；live 复测 `bench_ws --profile`：输出 720×384、**26.29 fps**（≥25 达标，
+基线 26.60；首次测量撞上偶发 nvJPEG 同步抖动 24.59 fps，复测恢复），日志 0 错误。
+
 ## 使用
 
 运行时 Python：`C:/cuiarm/ComfyUI_windows_portable/python_embeded/python.exe`。
@@ -416,9 +463,11 @@ JOYOMNI_STATIC_TEXT_MODE=zero JOYOMNI_KVSTORE_APPROX=1 JOYOMNI_KVSTORE_APPROX_1S
 | `JOYOMNI_POST_SCALE` | 2 | 输出端双三次放大倍数（1=关；2 时 360×192→720×384，576×336→1152×672） |
 | `JOYOMNI_POST_USM` | 70 | 输出链第一级 3x3 细粒度 USM 百分比（0=关；旧默认 45 偏软，80+ 单级会出现光晕） |
 | `JOYOMNI_POST_USM2` | 35 | 输出链第二级 5x5 中半径 USM 百分比（0=关；与第一级叠加后 lap_var 3.4→5.9–6.6） |
-| `JOYOMNI_POST_TILE_HI` | 3.2 | 分块自适应增益上限（0=关，退回全局 70/35 USM）。按块高频能量分配 USM 增益，平坦块不增强，避免全局锐化把平坦区噪声/压缩块放大成「塑料感」；33 帧确定性 A/B：lap_var 73.5→111.3、sharpness 6.556→6.845、平坦噪声 1.033→1.026，无过冲、无可测性能代价 |
+| `JOYOMNI_POST_TILE_HI` | 6 | 分块自适应增益上限（0=关，退回全局 70/35 USM）。按块高频能量分配 USM 增益，平坦块不增强，避免全局锐化把平坦区噪声/压缩块放大成「塑料感」；与 CAS 门控联用 33 帧确定性 A/B：lap_var 111.1→206.5、平坦噪声 1.020→1.007、过冲 0 |
 | `JOYOMNI_POST_TILE_LO` | 0 | 分块增益下限（平坦块保留的最小增益比例） |
 | `JOYOMNI_POST_TILE_BLOCKS` | 12 | 分块数（长宽各切 N 块，双线性羽化避免块边界） |
+| `JOYOMNI_POST_CAS` | 1 | 局部对比度自适应门控（0=关，退回纯分块增益）。在 12×12 块增益之上逐像素乘 3×3 灰度动态范围门 `rng/(rng+K/255)`，压制块内平坦处的 JPEG 噪声与孤立脉冲、保留真实边缘（AMD FidelityFX-CAS 思路） |
+| `JOYOMNI_POST_CAS_K` | 6 | CAS 门控半响应阈值（以 0–255 灰度动态范围计，越小越激进） |
 | `JOYOMNI_SIGMA_SHIFT` | 空 | 覆盖 flow-matching 的 `sd3_time_shift` shift（训练值 5.159）。不改步数、不增前向；1 = 均匀 sigma（社区 `sgm_uniform` 思路），越小则末步噪声起点越低、跨度越小 |
 | `JOYOMNI_SIGMAS` | 空 | 显式指定 `num_inference_steps+1` 个降序 sigma（须 1 开头、0 结尾），优先级高于 `JOYOMNI_SIGMA_SHIFT`；用于精细扫 SNR 落点 |
 | `JOYOMNI_STREAM_PRIORITY` | 空 | 给所有阶段 CUDA stream 指定同一优先级（默认只把 DiT 提到 -1）；实测对 384×216 的 nvJPEG 同步抖动无明显收益，仅作排查开关 |
@@ -437,6 +486,10 @@ SWEEP_PUSH_FPS=60 python sweep.py --configs '[{"name":"288_s2_exact","w":288,"h"
 .../python.exe .../joyai-compat/frame_metrics.py <B目录> <A目录> --base <基线目录>
 # 单次加载扫分块增益参数（默认 8 档网格，结果目录 tile_ab/<name>/）
 .../python.exe .../joyai-compat/tile_sweep.py --out tile_ab
+# 单次加载对比 2步精确 / 3步近似KV / 3步精确，并导出未后处理 raw 帧
+.../python.exe .../joyai-compat/path_ab.py --out path_ab
+# 基于 raw_s2 帧离线扫 CAS 局部对比度门控 + 分块增益组合
+.../python.exe .../joyai-compat/freq_eval.py path_ab/raw_s2
 python quality_eval.py --out qe6 --ref-ip 032fa073-cff1-4f80-8871-2638d24e01d5 --source-ip 0d0ce291-a7e3-4a13-9849-7dc8f179008b --prompt "将我替换为参考图片中的角色。" --configs '[{"name":"gold288_s4_dyn","w":288,"h":168,"steps":4,"approx":0,"approx1":0,"static_text":0,"static_mode":"zero","chunks":9}]'
 # VAE CUDA Graph 微基准
 python bench_vae.py

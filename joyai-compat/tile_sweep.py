@@ -95,13 +95,17 @@ def main() -> None:
         name = cfg["name"]
         out_dir = out_root / name
         out_dir.mkdir(parents=True, exist_ok=True)
-        for k in ("JOYOMNI_POST_TILE_HI", "JOYOMNI_POST_TILE_LO", "JOYOMNI_POST_TILE_BLOCKS"):
+        for k in ("JOYOMNI_POST_TILE_HI", "JOYOMNI_POST_TILE_LO", "JOYOMNI_POST_TILE_BLOCKS",
+                  "JOYOMNI_POST_CAS", "JOYOMNI_POST_CAS_K"):
             os.environ.pop(k, None)
         hi = float(cfg.get("tile_hi", 0))
         if hi > 0:
             os.environ["JOYOMNI_POST_TILE_HI"] = str(hi)
             os.environ["JOYOMNI_POST_TILE_LO"] = str(cfg.get("tile_lo", 0))
             os.environ["JOYOMNI_POST_TILE_BLOCKS"] = str(cfg.get("tile_blocks", 12))
+        if float(cfg.get("cas_k", 0)) > 0:
+            os.environ["JOYOMNI_POST_CAS"] = "1"
+            os.environ["JOYOMNI_POST_CAS_K"] = str(float(cfg["cas_k"]))
         runtime.output_quality = int(cfg.get("quality", 60))
         seed_all()
         ts = time.time()

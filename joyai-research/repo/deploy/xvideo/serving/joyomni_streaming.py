@@ -2137,6 +2137,20 @@ class JoyOmniV2VStreamingSession:
                 )
                 _gain = _tile_lo + (_tile_hi - _tile_lo) * _e
                 del _be, _e, _emin, _emax
+            # Optional per-pixel local-contrast gate (AMD FidelityFX-CAS idea):
+            # a 12x12 tile gain is coarse and still sharpens flat patches inside
+            # a textured tile. 3x3 dynamic range suppresses isolated JPEG noise
+            # while keeping true edges/texture. Default off -> bit-identical.
+            _cas = float(os.environ.get("JOYOMNI_POST_CAS", "0") or 0)
+            if _cas > 0:
+                _cas_k = float(os.environ.get("JOYOMNI_POST_CAS_K", "6") or 6)
+                _gray = _x.mean(dim=1, keepdim=True)
+                _mx = _pc.max_pool2d(_gray, kernel_size=3, stride=1, padding=1)
+                _mn = -_pc.max_pool2d(-_gray, kernel_size=3, stride=1, padding=1)
+                _rng = (_mx - _mn) * 255.0
+                _gate = _rng / (_rng + _cas_k)
+                _gain = _gain * _gate
+                del _mx, _mn, _rng, _gate, _gray
             if _post_usm > 0:
                 _k1 = torch.tensor(
                     [[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]],
