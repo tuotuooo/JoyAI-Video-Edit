@@ -3,7 +3,7 @@
 Usage:
   python run_joyai.py [extra JoyAI args]
 
-Defaults select the tuned quality-first profile: native ATen operator layer
+Defaults select the tuned >=25 fps profile: native ATen operator layer
 (replacing the compiled joyomni_ops + pure-Python shim), hand-written NVRTC
 fused CUDA kernels, FP8 image/text linear layers via cuBLASLt
 (torch._scaled_mm), whole-chunk CUDA Graph replay, cuDNN autotune for the VAE
@@ -95,13 +95,25 @@ ENV = {
 
 DEFAULT_ARGS = [
     "--port", "8081",
-    # 576x336 (1.78x the pixels of 432x240; the 456-528x288 sizes drift/break)
-    # + 3 steps + exact KV store -> ~8 fps effective at ~1.0 s/chunk. 2 steps at
-    # this size drifts (identity/colour change), so 3 steps is the minimum.
-    "--width", "576",
-    "--height", "336",
-    "--num-inference-steps", "3",
+    # 336x192 + 2 steps + exact KV store: the highest-resolution preset that
+    # still holds >=25 fps live after the fused VAE-norm / fused-KV work
+    # (live bench 28.4 fps, output 672x384 after the 2x post upscale).
+    # 288x168/3 steps measured 22.6 fps live (below 25); 576x336/3 steps ~10 fps.
+    "--width", "336",
+    "--height", "192",
+    "--num-inference-steps", "2",
     "--fps", "30",
+    # face-gate ergonomics: the entry gate (and the gate re-armed after a
+    # periodic recalibration / person-return / person-count reset) was asking
+    # for 24 consecutive still frames (1 s at 24 fps) with very tight per-frame
+    # motion; natural micro-motion reset the streak and the UI kept showing
+    # "hold still, focusing". Shorter streak + slightly looser motion, and
+    # recalibrate every 1800 accepted frames (~60 s at 30 fps) instead of 600
+    # (~20 s), which was the main reason the prompt came back so often.
+    "--face-gate-stable-frames", "12",
+    "--face-gate-move-eps", "0.03",
+    "--face-gate-settle-drift", "0.07",
+    "--kv-reset-frames", "1800",
     # clarity transport: MJPEG both ways (no x264 smearing) at high JPEG quality
     # (the UI's 20/40/60 tiers resolved to q60; 92 dB-vs-raw is ~+4 dB over 60 and
     # ~+8 dB over the h264 crf20 downlink the browser would otherwise pick)
@@ -180,7 +192,7 @@ def main() -> None:
     args = DEFAULT_ARGS + extra
     sys.argv = [str(ENTRY)] + args
     print("[compat] fast profile: native ATen ops + FP8 linear + CUDA Graph + NVRTC kernels")
-    print("[compat] quality preset: first-capture static text KV + 3-step + exact KV store + static FP8, 576x336 @30fps (2x post upscale + mild USM, MJPEG q92 both ways, VAE fp16)")
+    print("[compat] quality preset: first-capture static text KV + 2-step + exact KV store + static FP8, 336x192 @30fps (2x post upscale + mild USM, MJPEG q92 both ways, VAE fp16)")
     print(f"[compat] launch: {ENTRY} {' '.join(args)}")
     runpy.run_path(str(ENTRY), run_name="__main__")
 

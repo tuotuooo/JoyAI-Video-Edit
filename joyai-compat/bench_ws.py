@@ -26,7 +26,8 @@ async def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8081)
     ap.add_argument("--ref", default="032fa073-cff1-4f80-8871-2638d24e01d5")
-    ap.add_argument("--steps", type=int, default=3)
+    ap.add_argument("--steps", type=int, default=0,
+                    help="0 = omit num_inference_steps and use the server's --num-inference-steps")
     ap.add_argument("--fps", type=float, default=30.0)
     ap.add_argument("--seconds", type=float, default=12.0)
     ap.add_argument("--warmup", type=float, default=3.0)
@@ -55,13 +56,14 @@ async def main() -> None:
             "type": "start", "session_id": sid,
             "prompt": "将我替换为参考图片中的角色。",
             "width": 576, "height": 336,
-            "num_inference_steps": args.steps,
             "use_pe": False, "detection_mode": "off", "seed": 42,
             "kv_reset_frames": 0, "output_quality": 92, "fps": args.fps,
             "output_codec": "mjpeg", "input_codec": "mjpeg",
             "max_temporal_ids": 8, "freeze_kv_on_static": False, "profile_timings": False,
             "ref_image": ref_url,
         }
+        if args.steps > 0:
+            start["num_inference_steps"] = args.steps
         await ws.send(json.dumps(start))
 
         done = asyncio.Event()
