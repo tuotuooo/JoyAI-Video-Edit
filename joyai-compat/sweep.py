@@ -42,6 +42,12 @@ def run_one(runtime, cfg: dict, frames_cache: dict, ref_image=None) -> dict:
     os.environ["JOYOMNI_PROMPT_MAX_TOKENS"] = str(int(cfg.get("prompt_tokens", 0)))
     os.environ["JOYOMNI_STATIC_TEXT"] = str(int(cfg.get("static_text", 0)))
     os.environ["JOYOMNI_STATIC_TEXT_MODE"] = str(cfg.get("static_mode", "zero"))
+    os.environ.pop("JOYOMNI_SIGMA_SHIFT", None)
+    os.environ.pop("JOYOMNI_SIGMAS", None)
+    if cfg.get("sigma_shift") is not None:
+        os.environ["JOYOMNI_SIGMA_SHIFT"] = str(cfg["sigma_shift"])
+    if cfg.get("sigmas"):
+        os.environ["JOYOMNI_SIGMAS"] = str(cfg["sigmas"])
     w, h, steps = int(cfg["w"]), int(cfg["h"]), int(cfg["steps"])
     name = cfg.get("name") or f"{w}x{h}-s{steps}-p{cfg.get('prompt_tokens', 0)}-a{cfg.get('approx', 0)}{cfg.get('approx1', 0)}"
     warm = int(cfg.get("warmup", 3))

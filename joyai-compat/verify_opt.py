@@ -72,6 +72,8 @@ def main() -> None:
     ap.add_argument("--h", type=int, default=336)
     ap.add_argument("--steps", type=int, default=3)
     ap.add_argument("--chunks", type=int, default=5)
+    ap.add_argument("--quality", type=int, default=60,
+                    help="JPEG output quality (runtime default is 60); use 92/95 to match the live preset")
     args = ap.parse_args()
     if args.compare:
         compare_dirs(Path(args.compare[0]), Path(args.compare[1]))
@@ -87,6 +89,7 @@ def main() -> None:
         warmup_height=args.h, warmup_width=args.w,
     )
     print(f"[vfy] load_s={time.time() - t0:.1f}", flush=True)
+    runtime.output_quality = args.quality
     ref_image = Image.open(qe.resolve_ref(REF_IP)).convert("RGB")
     src_frames = qe.make_motion_frames(qe.resolve_ref(SRC_IP))
     frames = [f.resize((args.w, args.h), Image.LANCZOS) for f in src_frames]
@@ -136,10 +139,13 @@ def main() -> None:
                 print(f"[vfy] timeout at chunk {ci}", flush=True)
                 break
             for j, data in enumerate(r.jpegs or []):
-                if isinstance(data, np.ndarray):
-                    Image.fromarray(data).save(out_dir / f"c{ci:02d}_f{j}.png")
-                else:
-                    Image.open(__import__("io").BytesIO(data)).save(out_dir / f"c{ci:02d}_f{j}.png")
+                try:
+                    if isinstance(data, np.ndarray):
+                        Image.fromarray(data).save(out_dir / f"c{ci:02d}_f{j}.png")
+                    else:
+                        Image.open(__import__("io").BytesIO(data)).save(out_dir / f"c{ci:02d}_f{j}.png")
+                except Exception as exc:  # occasional empty JPEG frame from nvJPEG
+                    print(f"[vfy] skip c{ci:02d}_f{j}: {exc}", flush=True)
             prof = r.profile
             row = {k: round(float(prof[k]), 4) for k in
                    ("dit_denoise_s", "kv_store_s", "vae_decode_s", "vae_encode_s") if k in prof}

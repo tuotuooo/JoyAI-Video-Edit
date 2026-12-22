@@ -1,3 +1,4 @@
+import os
 from dataclasses import dataclass
 from typing import Tuple, Union
 
@@ -9,6 +10,39 @@ from diffusers.schedulers.scheduling_utils import SchedulerMixin
 
 
 logger = logging.get_logger(__name__)
+
+
+def sigma_override(sigmas: torch.Tensor) -> torch.Tensor:
+    """Env-gated sigma schedule override (compat layer; no-op when unset).
+
+    JOYOMNI_SIGMA_SHIFT=<float> re-applies sd3_time_shift with an arbitrary
+    shift instead of the trained config.shift (5.159).  JOYOMNI_SIGMAS accepts
+    an explicit descending list of num_inference_steps+1 sigmas, which wins over
+    the shift form.  Both keep sigma[0]=1 and sigma[-1]=0 so the Euler schedule
+    stays a valid flow-matching path, and only change where the intermediate
+    SNR levels land (i.e. which denoise pass owns the high-frequency detail).
+    """
+    explicit = os.environ.get("JOYOMNI_SIGMAS", "").strip()
+    shift_raw = os.environ.get("JOYOMNI_SIGMA_SHIFT", "").strip()
+    if not explicit and not shift_raw:
+        return sigmas
+    dtype, device = sigmas.dtype, sigmas.device
+    if explicit:
+        vals = [float(v) for v in explicit.split(",") if v.strip()]
+        if len(vals) != sigmas.numel():
+            raise ValueError(
+                f"JOYOMNI_SIGMAS needs {sigmas.numel()} values, got {len(vals)}"
+            )
+        out = torch.tensor(vals, dtype=dtype, device=device)
+    else:
+        shift = float(shift_raw)
+        t = torch.linspace(1, 0, sigmas.numel(), dtype=dtype, device=device)
+        out = (shift * t) / (1 + (shift - 1) * t)
+    if abs(float(out[0]) - 1.0) > 1e-3 or abs(float(out[-1])) > 1e-3:
+        raise ValueError("JOYOMNI_SIGMAS must start at 1 and end at 0")
+    if not torch.all(out[:-1] >= out[1:] - 1e-6):
+        raise ValueError("JOYOMNI_SIGMAS must be monotonically descending")
+    return out
 
 
 @dataclass
@@ -60,6 +94,7 @@ class FlowMatchDiscreteScheduler(SchedulerMixin, ConfigMixin):
 
         sigmas = torch.linspace(1, 0, num_inference_steps + 1)
         sigmas = self.sd3_time_shift(sigmas)
+        sigmas = sigma_override(sigmas)
 
         if not self.config.reverse:
             sigmas = 1 - sigmas

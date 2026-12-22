@@ -96,6 +96,17 @@ ENV = {
     "JOYOMNI_POST_SCALE": "2",
     "JOYOMNI_POST_USM": "70",
     "JOYOMNI_POST_USM2": "35",
+    # Block-adaptive gain (round 23): scale the two USM passes by the local
+    # high-frequency energy of a 12x12 tile grid (bilinear feathering), so flat
+    # blocks keep their original samples while detail-rich blocks get up to 3.2x
+    # the sharpening. Deterministic 33-frame A/B at 360x192/2-step/q60:
+    # lap_var 73.5 -> 111.3 (+51%), sharpness 6.556 -> 6.845 (+4.4%), flat-area
+    # noise 1.033 -> 1.026 (no increase), no overshoot, no measurable cost
+    # (dit 0.211-0.220 s, jpeg 0.006-0.010 s/chunk). Global USM amplifies JPEG
+    # blocking in smooth areas -> "plastic / waxy" look; this avoids it.
+    "JOYOMNI_POST_TILE_HI": "3.2",
+    "JOYOMNI_POST_TILE_LO": "0",
+    "JOYOMNI_POST_TILE_BLOCKS": "12",
 }
 
 DEFAULT_ARGS = [
@@ -199,7 +210,7 @@ def main() -> None:
     args = DEFAULT_ARGS + extra
     sys.argv = [str(ENTRY)] + args
     print("[compat] fast profile: native ATen ops + FP8 linear + CUDA Graph + NVRTC kernels")
-    print("[compat] quality preset: first-capture static text KV + 2-step + exact KV store + static FP8, 360x192 @30fps (2x post upscale + 2-pass USM, MJPEG q92 both ways, VAE fp16)")
+    print("[compat] quality preset: first-capture static text KV + 2-step + exact KV store + static FP8, 360x192 @30fps (2x post upscale + 2-pass tile-adaptive USM, MJPEG q92 both ways, VAE fp16)")
     print(f"[compat] launch: {ENTRY} {' '.join(args)}")
     runpy.run_path(str(ENTRY), run_name="__main__")
 

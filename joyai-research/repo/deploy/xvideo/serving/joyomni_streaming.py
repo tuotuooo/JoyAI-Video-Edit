@@ -1023,6 +1023,11 @@ class JoyOmniV2VStreamingSession:
             int(kvstore_approx_enabled()) + 2 * int(kvstore_approx_1step_enabled()),
             int(getattr(self, "_static_text_steps", None) is not None),
             int(fused_kv_enabled()),
+            # graph capture bakes ts_vals/dt_vals as graph-time constants, so a
+            # different sigma schedule must never reuse an existing runner
+            # (sweep.py switches configs inside one process).
+            os.environ.get("JOYOMNI_SIGMAS", "").strip(),
+            os.environ.get("JOYOMNI_SIGMA_SHIFT", "").strip(),
         )
 
     def _maybe_prepare_graph_runner(self) -> None:
@@ -2106,13 +2111,39 @@ class JoyOmniV2VStreamingSession:
                     _x, scale_factor=_post_scale, mode="bicubic", align_corners=False
                 )
             _c = _x.shape[1]
+            # Env-gated block-adaptive gain: only "detail-rich" tiles get the
+            # full unsharp gain, flat tiles keep their original samples.  This
+            # is the inference-side analogue of STAR's dynamic-frequency /
+            # local-information enhancement: a global USM amplifies JPEG noise
+            # in smooth areas (plastic/waxy look) while ringing at strong edges.
+            # Default off -> bit-identical to the plain two-pass USM path.
+            _tile_hi = float(os.environ.get("JOYOMNI_POST_TILE_HI", "0") or 0)
+            _gain = 1.0
+            if _tile_hi > 0:
+                _tile_lo = float(os.environ.get("JOYOMNI_POST_TILE_LO", "0") or 0)
+                _tile_blocks = max(2, int(os.environ.get("JOYOMNI_POST_TILE_BLOCKS", "12") or 12))
+                _k1e = torch.tensor(
+                    [[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]],
+                    device=_x.device, dtype=_x.dtype,
+                ).view(1, 1, 3, 3) / 16.0
+                _be = _pc.conv2d(_x, _k1e.repeat(_c, 1, 1, 1), padding=1, groups=_c)
+                _e = (_x - _be).abs().mean(dim=1, keepdim=True)
+                _e = _pc.adaptive_avg_pool2d(_e, (_tile_blocks, _tile_blocks))
+                _emin = _e.amin(dim=(1, 2, 3), keepdim=True)
+                _emax = _e.amax(dim=(1, 2, 3), keepdim=True)
+                _e = (_e - _emin) / (_emax - _emin + 1e-6)
+                _e = _pc.interpolate(
+                    _e, size=(_x.shape[2], _x.shape[3]), mode="bilinear", align_corners=False
+                )
+                _gain = _tile_lo + (_tile_hi - _tile_lo) * _e
+                del _be, _e, _emin, _emax
             if _post_usm > 0:
                 _k1 = torch.tensor(
                     [[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]],
                     device=_x.device, dtype=_x.dtype,
                 ).view(1, 1, 3, 3) / 16.0
                 _b1 = _pc.conv2d(_x, _k1.repeat(_c, 1, 1, 1), padding=1, groups=_c)
-                _x = _x + (_post_usm / 100.0) * (_x - _b1)
+                _x = _x + (_post_usm / 100.0) * _gain * (_x - _b1)
             if _post_usm2 > 0:
                 _k2 = torch.tensor(
                     [[1.0, 4.0, 6.0, 4.0, 1.0], [4.0, 16.0, 24.0, 16.0, 4.0],
@@ -2121,7 +2152,7 @@ class JoyOmniV2VStreamingSession:
                     device=_x.device, dtype=_x.dtype,
                 ).view(1, 1, 5, 5) / 256.0
                 _b2 = _pc.conv2d(_x, _k2.repeat(_c, 1, 1, 1), padding=2, groups=_c)
-                _x = _x + (_post_usm2 / 100.0) * (_x - _b2)
+                _x = _x + (_post_usm2 / 100.0) * _gain * (_x - _b2)
             frames_chw = (_x.clamp_(0, 1).float().mul_(255.0).add_(0.5)).to(torch.uint8).contiguous()
             del _x
         else:

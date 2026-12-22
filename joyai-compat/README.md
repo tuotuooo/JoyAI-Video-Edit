@@ -281,6 +281,8 @@ gold = 同分辨率 4 步动态文本 + 精确 store，`qe8/gold{288,336,384,432
 | 288×168 / 1 步 / 精确 / first 静态 | 9.53 dB（qe2） | 8.60 dB | 64.3 | 3.50 | 单步跳跃 → 明显发虚 |
 | 240×144 / 2 步 / 精确 / first 静态 | 9.62 dB | 8.32 dB | 65.2 | 6.56 | 分辨率过小 → 构图/身份跟随变差，出现不跟人脸的漂移 |
 
+- **少步 sigma 调度不是免费画质**：4 档确定性 A/B（见上表）显示把 shift 从 5.159 往均匀 sigma 挪会掉纹理与颜色，
+  不增加 DiT 前向也换不来清晰度；想真正增加细节只能回到更多步数/更高生成分辨率/更精细量化粒度。
 - **`zero` 静态文本是旧档画质差的根因**：288×168 / 2 步 / 精确下 `first` 12.78 dB vs `zero` 5.62 dB（qe5，73 帧）。
   `zero` 只用 prompt embedding 算 txt K/V，模型基本忽略编辑指令与参考身份。
 - **2 步下不要用近似 store**：`first` 2 步 exact 12.78 dB / 清晰度 5.08，approx 只有 9.50 dB / 清晰度 7.24（qe5）。
@@ -298,6 +300,58 @@ gold = 同分辨率 4 步动态文本 + 精确 store，`qe8/gold{288,336,384,432
 - **静态文本**（`zero` 模式，384×216 / 2 步 / 精确 store）：`r384_s2_st` vs `r384_s2` 平均 28.28 dB，主要变软一些。
 - **1 步 + 近似 store 相对 1 步精确 store**（384×216，完整提示词）：`fast384_p0` vs `exact384_p0`
   平均 33.60 dB、mean_abs 3.88；当时结论“肉眼干净”，但后续在真实 RV2V 场景里被上面 2 步精确与 approx 的差异推翻。
+
+### 第 20–23 轮：sigma 调度 A/B（负结果）与分块自适应增益
+
+`JOYOMNI_SIGMA_SHIFT` / `JOYOMNI_SIGMAS` 落地后，用 `verify_opt.py`（360×192 / 2 步 / 5 chunk / 33 帧、
+`frame_metrics.py` 统计）做了 4 档确定性 A/B。**结论：不要改生产默认的 shift=5.159。**
+
+| shift | 中间 sigma | lap_var | sharpness | 平坦区噪声 | vs 基线 PSNR | 目视 |
+|---|---|---|---|---|---|---|
+| **5.159（默认）** | 0.8376 | **73.5** | **6.556** | 1.033 | — | 刺绣颜色/花纹最丰富 |
+| 3 | 0.75 | 60.8 | 6.052 | 1.074 | 17.31 dB | 略减 |
+| 1（均匀 sigma） | 0.5 | 110.9* | 8.278* | 1.439* | 13.80 dB | 明显褪色发平 |
+| 0.5 | 0.3333 | 53.9 | 5.257 | 0.953 | 13.55 dB | 纹理变淡、发灰 |
+
+`*` shift=1 档撞上偶发空 JPEG 只导出 1 帧，指标不可与 33 帧档直接比较，但目视趋势一致。
+高 shift 把去噪跨度集中在高噪声段，恰好保住 2 步配置的输入结构与颜色；往均匀 sigma 挪是**丢纹理**而不是提纹理。
+两个开关因此保留为可选实验项（`_graph_key` 已加签名，单进程切配置不会误复用 CUDA graph），但默认不动。
+
+顺带发现 `JoyOmniRuntime.output_quality` 默认 60、`verify_opt.py` 从未覆盖，历史 A/B 导出帧其实是 q60 JPEG
+（比 live q92 压缩重），相对比较有效但锐化/噪声结论需在 q92/95 复验 → `verify_opt.py` 新增 `--quality`。
+另新增 `frame_metrics.py`（lap_var / sharpness / 平坦区局部 std / 过冲率 / 逐帧 PSNR）与空 JPEG 容错跳过。
+
+分块自适应增益（`JOYOMNI_POST_TILE_*`）是「仅对某一块做处理」的落地：放大后按 N×N 块的高频能量分配
+两级 USM 增益并双线性羽化，平坦块基本不动、纹理块拿满增益，专治全局锐化把压缩块/噪声放大成「塑料感」。
+默认关闭时逐位等同现状；服务端定参见待办 #33。
+
+第一轮服务端 A/B（`verify_opt.py` 4 档 × 33 帧，基线 = 无 tile / q60）：
+
+| 配置 | lap_var | sharpness | 平坦区噪声 | vs 基线 PSNR |
+|---|---|---|---|---|
+| 基线（全局 70/35） | **73.5** | **6.556** | 1.033 | — |
+| tile 1.0/0/12 | 41.5 | 6.090 | 0.947 | 39.06 dB |
+| tile 1.6/0/12 | 54.6 | 6.281 | 0.969 | 41.01 dB |
+| tile 1.6/0/8 | 62.3 | 6.474 | 0.995 | 41.38 dB |
+| q95（无 tile） | 69.2 | 6.426 | 0.977 | 38.62 dB |
+
+hi≤1.6 全部**更软**：离线实验是在已锐化成片上叠增强，服务端却是把 gain 乘在未锐化帧的 USM 残差上，
+增益均值远小于 1，等效锐化强度弱于基线 → 需要更高 hi 才能在同一锐度上比较噪声。
+各档 MEDIAN `dit_denoise_s` 0.211~0.220 s、`jpeg` 0.006~0.010 s/chunk，分块增益无性能代价。
+`tile_sweep.py` 单次加载扫 hi=2.4/3.2、blocks=8/12、lo=0/0.3、q60/q95 共 8 档，7 min 出全部结果：
+
+| 配置 | lap_var | sharpness | 平坦噪声 | p90 梯度 | 过冲 |
+|---|---|---|---|---|---|
+| base（全局 70/35, q60） | 73.5 | 6.556 | 1.033 | 24.87 | 0 |
+| t24b12 / q60 | 79.7 | 6.496 | 0.981 | 25.38 | 0 |
+| t24b12q95 | 77.7 | 6.623 | 0.954 | 25.87 | 0 |
+| **t32b12 / q60（选为默认）** | **111.3** | **6.845** | **1.026** | **27.13** | **0** |
+| t32b8 / q60 | 135.3 | 7.115 | 1.072 | 28.13 | 0 |
+| t24b8 / q60 | 92.3 | 6.689 | 1.020 | 26.08 | 0 |
+
+`t32b12` 是帕累托点：锐度 +51%（lap_var）、边缘梯度 +4.4%（sharpness）、强边缘对比 +9%，
+平坦区噪声与基线持平且无过冲；`t32b8` 更锐但平坦噪声已超基线，留作更激进档。
+已写入 `run_joyai.py` 的 ENV 默认（可 `JOYOMNI_POST_TILE_HI=0` 一键退回全局 USM）。
 
 ## 使用
 
@@ -323,6 +377,10 @@ C:/cuiarm/ComfyUI_windows_portable/python_embeded/python.exe C:/Users/asus/WorkB
 .../python.exe .../joyai-compat/run_joyai.py --width 384 --height 216
 # 最流畅：288x168 / 2 步（约 30–32 fps，画面明显更软，输出 576x336）
 .../python.exe .../joyai-compat/run_joyai.py --width 288 --height 168 --num-inference-steps 2
+# 少步生成的 SNR 落点实验（不增加前向、帧率不变；社区 sgm_uniform 思路）
+JOYOMNI_SIGMA_SHIFT=1 .../python.exe .../joyai-compat/run_joyai.py
+JOYOMNI_SIGMAS=1,0.6,0 .../python.exe .../joyai-compat/run_joyai.py
+# 单进程多配置扫参也支持 {"sigma_shift": 1} 或 {"sigmas": "1,0.6,0"}
 # 去掉放大/锐化只保留模型原始分辨率输出（省 ~10–20 ms/chunk 与带宽）
 JOYOMNI_POST_SCALE=1 JOYOMNI_POST_USM=0 JOYOMNI_POST_USM2=0 .../python.exe .../joyai-compat/run_joyai.py
 # 调节“保持不动，正在稳定画面”的门槛：帧数越小越快进入编辑；0 关闭周期校准重置
@@ -356,6 +414,11 @@ JOYOMNI_STATIC_TEXT_MODE=zero JOYOMNI_KVSTORE_APPROX=1 JOYOMNI_KVSTORE_APPROX_1S
 | `JOYOMNI_POST_SCALE` | 2 | 输出端双三次放大倍数（1=关；2 时 360×192→720×384，576×336→1152×672） |
 | `JOYOMNI_POST_USM` | 70 | 输出链第一级 3x3 细粒度 USM 百分比（0=关；旧默认 45 偏软，80+ 单级会出现光晕） |
 | `JOYOMNI_POST_USM2` | 35 | 输出链第二级 5x5 中半径 USM 百分比（0=关；与第一级叠加后 lap_var 3.4→5.9–6.6） |
+| `JOYOMNI_POST_TILE_HI` | 3.2 | 分块自适应增益上限（0=关，退回全局 70/35 USM）。按块高频能量分配 USM 增益，平坦块不增强，避免全局锐化把平坦区噪声/压缩块放大成「塑料感」；33 帧确定性 A/B：lap_var 73.5→111.3、sharpness 6.556→6.845、平坦噪声 1.033→1.026，无过冲、无可测性能代价 |
+| `JOYOMNI_POST_TILE_LO` | 0 | 分块增益下限（平坦块保留的最小增益比例） |
+| `JOYOMNI_POST_TILE_BLOCKS` | 12 | 分块数（长宽各切 N 块，双线性羽化避免块边界） |
+| `JOYOMNI_SIGMA_SHIFT` | 空 | 覆盖 flow-matching 的 `sd3_time_shift` shift（训练值 5.159）。不改步数、不增前向；1 = 均匀 sigma（社区 `sgm_uniform` 思路），越小则末步噪声起点越低、跨度越小 |
+| `JOYOMNI_SIGMAS` | 空 | 显式指定 `num_inference_steps+1` 个降序 sigma（须 1 开头、0 结尾），优先级高于 `JOYOMNI_SIGMA_SHIFT`；用于精细扫 SNR 落点 |
 | `JOYOMNI_STREAM_PRIORITY` | 空 | 给所有阶段 CUDA stream 指定同一优先级（默认只把 DiT 提到 -1）；实测对 384×216 的 nvJPEG 同步抖动无明显收益，仅作排查开关 |
 | `JOYOMNI_LOW_VRAM` | 1 | 低显存加载策略 |
 | `JOYOMNI_SKIP_LOAD_WARMUP` | 0 | 跳过加载期双方向 warmup（基准用） |
@@ -368,6 +431,10 @@ python bench.py --width 288 --height 168 --steps 2 --seconds 18 --push-fps 24
 # 多配置连续压测（一次加载；SWEEP_PUSH_FPS=60 时输入饱和，测会话吞吐上限）
 SWEEP_PUSH_FPS=60 python sweep.py --configs '[{"name":"288_s2_exact","w":288,"h":168,"steps":2,"approx":0,"approx1":0,"static_text":1,"static_mode":"first","seconds":8}]' --ref-ip 032fa073-cff1-4f80-8871-2638d24e01d5
 # 画质评估（同 seed，导出 qe6/<name>/cXX_fY.jpg，并打印 PSNR/清晰度；--ref-ip/--source-ip/--prompt 还原真实 RV2V）
+# 确定性 A/B 导出帧的锐度/噪声/过冲/逐帧 PSNR 统计（--quality 95 对齐 live 压缩档）
+.../python.exe .../joyai-compat/frame_metrics.py <B目录> <A目录> --base <基线目录>
+# 单次加载扫分块增益参数（默认 8 档网格，结果目录 tile_ab/<name>/）
+.../python.exe .../joyai-compat/tile_sweep.py --out tile_ab
 python quality_eval.py --out qe6 --ref-ip 032fa073-cff1-4f80-8871-2638d24e01d5 --source-ip 0d0ce291-a7e3-4a13-9849-7dc8f179008b --prompt "将我替换为参考图片中的角色。" --configs '[{"name":"gold288_s4_dyn","w":288,"h":168,"steps":4,"approx":0,"approx1":0,"static_text":0,"static_mode":"zero","chunks":9}]'
 # VAE CUDA Graph 微基准
 python bench_vae.py
@@ -375,8 +442,9 @@ python bench_vae.py
 
 ## 已知限制与权衡
 
-- 默认档仍有损：360×192 + 2 步 + 精确 store + `first` 静态文本 + 静态 FP8 + VAE fp16，输出端 2x 放大 + 两级 USM 后
-  以 MJPEG q92 发送（放大/锐化是显示端增强，不增加生成细节；真实细节来自 360×192 的生成结果）。
+- 默认档仍有损：360×192 + 2 步 + 精确 store + `first` 静态文本 + 静态 FP8 + VAE fp16，输出端 2x 放大 +
+  12×12 分块自适应两级 USM 后以 MJPEG q92 发送（放大/锐化是显示端增强，不增加生成细节；真实细节来自 360×192 的生成结果）。
+  分块增益只解决「越处理越糊」的次生问题（平坦区噪声/压缩块被全局放大），不解决 2 步 + 低分辨率已经丢掉的真实高频。
 - **吞吐换清晰度**：新默认 360×192 / 2 步 live websocket 实测 26.4 fps（0.303 s/chunk，720×384）；
   更清晰档 384×216 / 2 步 ≈21 fps（768×432）、432×240 / 3 步 ≈14–15 fps、576×336 / 3 步 ≈10 fps
   （0.76–0.79 s/chunk，1152×672）；最流畅档 288×168 / 2 步 ≈30–32 fps 但画面更软。
