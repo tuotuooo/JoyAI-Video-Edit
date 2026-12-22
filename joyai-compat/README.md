@@ -14,16 +14,18 @@
    （`zero` 模式只用 prompt embedding 做零阶缓存，编辑指令会失效，已弃用）。
 6. **精确 KV store**（`JOYOMNI_KVSTORE_APPROX=0`）：2 步去噪后再跑一次 img-only store 前向写入 clean K/V。
    近似 store（复用最后一步去噪的 K/V）在 2 步下最后一步输入噪声仍很大（sigma≈0.84），画质明显变差，默认关闭。
-7. **画质优先工作点**：默认 288×168（旧 384×216 面积的 56%）+ 2 步 + 精确 store + first 捕获静态文本，
-   输出节奏 30 fps（实测吞吐约 27 fps，前端队列自适应播放）。
+7. **高画质档工作点**（64 GB 专用显存生效后的默认）：432×240（288×168 的 2.25 倍像素）+ 3 步 + 精确 store
+   + first 捕获静态文本，吞吐约 15 fps（30 fps 节奏由前端自适应丢帧/队列播放）；3 步才能把人脸/构图/服装
+   锁定到 4 步动态文本 gold 的水平（2 步在高分辨率下会漂移）。上一版 288×168 / 2 步档（约 27 fps）仍可用
+   参数覆盖切回。
 
 ## 当前状态（已验证）
 
-- 官方服务跑在 **`http://127.0.0.1:8081/`**，默认即画质优先档：
-  `288×168`、`--num-inference-steps 2`、`--fps 30`、`JOYOMNI_STATIC_TEXT_MODE=first`、
+- 官方服务跑在 **`http://127.0.0.1:8081/`**，默认即高画质档：
+  `432×240`、`--num-inference-steps 3`、`--fps 30`、`JOYOMNI_STATIC_TEXT_MODE=first`、
   `JOYOMNI_KVSTORE_APPROX=0`；启动日志会打印
   `img=fp8 (40/40), txt=fp8 (40/40)`、`STATIC-TEXT cached txt KV ...`（chunk 0 结束后还有
-  `STATIC-TEXT captured real txt KV from chunk0`）、`#####[GRAPH] captured whole-chunk graph ... (approx_kvstore=0)`。
+  `STATIC-TEXT captured real txt KV from chunk0: steps=3 ...`）、`#####[GRAPH] captured whole-chunk graph ... (approx_kvstore=0)`。
 - 新增文件：
   - `static_text.py`：静态文本 KV 构建（`build_static_text_kv`）、按步设置（`set_static_text_step`）与
     chunk 0 真实 K/V 捕获（`reset_txt_capture` / `collect_txt_capture`，`JOYOMNI_STATIC_TEXT_MODE=first`）。
@@ -43,11 +45,40 @@
     `JOYOMNI_PROMPT_MAX_TOKENS` + 近似开关。
   - `deploy/joyomni_ops/joyomni_ops/__init__.py`：早已替换为兼容 shim（原件备份 `.orig`）。
 - 运行时：ARM64 ComfyUI portable，PyTorch 2.16.0.dev+cu134，RTX Spark N1X（Blackwell sm_121，48 SM，
-  102 GiB 统一内存），无 triton / flash_attn / sageattention。官方代码与论文在 `../joyai-research/`。
+  统一内存 128 GB；专用 GPU 显存经 NVIDIA App 设为 64 GB 后 CUDA 可寻址 109.7 GiB），无 triton / flash_attn / sageattention。
+  官方代码与论文在 `../joyai-research/`。
 
 ## 性能实测
 
-### 画质优先档扫参（当前默认，RV2V 带参考图 `032fa073…`，`SWEEP_PUSH_FPS=60` 输入饱和 → 会话吞吐上限）
+### 高画质档扫参（当前默认 432×240 / 3 步，RV2V 带参考图 `032fa073…`，`SWEEP_PUSH_FPS=60` 输入饱和 → 会话吞吐上限）
+
+NVIDIA App 把专用 GPU 显存 8 → 64 GB（UMA carveout，需重启）后，CUDA 可寻址总量 102 → 109.7 GiB，
+但计算吞吐不变（显存多 ≠ 算力多），所以“提画质”= 提高分辨率 / 步数，代价是 fps 下降。
+
+| 配置 | 步数 | dit_s | vae_enc | vae_dec | pseudo | chunk 周期 | 输出帧率 | vs 同分辨率 gold（PSNR / mean_abs / 清晰度） |
+|---|---|---|---|---|---|---|---|---|
+| **432×240（新默认）** | **3** | 0.558 | 0.182 | 0.271 | 0.045 | 0.567 s | **14.95 fps** | **20.16 dB / 8.90 / 2.85**（gold 2.81） |
+| 432×240 | 4 | 0.661 | 0.175 | 0.268 | 0.044 | 0.672 s | 13.95 fps | 17.52 dB / 10.97 / 2.82 |
+| 432×240 | 2 | 0.441 | 0.157 | 0.266 | 0.044 | 0.449 s | 17.30 fps | 12.08 dB / 28.62 / 2.57，帧内出现换脸/长发漂移 |
+| 384×216 | 3 | 0.478 | 0.157 | 0.242 | 0.043 | 0.490 s | 16.02 fps | 13.02 dB / 39.15 / 7.11（gold 7.19） |
+| 384×216 | 4 | — | — | 0.095* | — | — | — | 14.02 dB / 33.21 / 6.64 |
+| 384×216 | 2 | 0.388 | 0.166 | 0.242 | 0.043 | 0.398 s | 19.46 fps | 12.84 dB / 41.56 / 5.27，嘴/胡须变形 |
+| 336×192 | 3 | 0.414 | 0.130 | 0.195 | 0.036 | 0.420 s | 19.87 fps | 13.68 dB / 36.30 / 6.69（gold 6.98） |
+| 336×192 | 2 | — | — | 0.076* | — | — | — | 12.46 dB / 43.24 / 6.29 |
+| 288×168（上一版默认）| 2 | 0.269 | 0.102 | 0.147 | 0.028 | 0.272 s | 29.46 fps | 10.05 dB / 61.80 / 6.33（gold 6.13） |
+| 288×168 | 4 | — | — | 0.061* | — | — | — | 9.91 dB / 56.78 / 5.37 |
+
+（`dit_s` 等来自 `sweep_q14.log`；带 `*` 的 vae 数字与 PSNR 来自 `qe8.log` 的 `quality_eval` 串行测量。
+gold = 同分辨率 4 步动态文本 + 精确 store，`qe8/gold{288,336,384,432}_s4_dyn`。）
+
+- 跨分辨率 PSNR 不可比（同一 seed 下模型在不同 token 网格上的构图/镜头完全不同，例如 432 是头肩近景、384 是半身），
+  所以先为 288/336/384/432 各跑一份同分辨率 gold 再比；对比图 `qe8/compare_288s2_vs_432s3.png`。
+- **结论**：432×240 / 3 步同时是“分辨率最高 + 最贴近 gold + 帧率与 384×216/3 步几乎相同（14.95 vs 16.02）”，
+  故选为新默认。2 步在高分辨率下明显漂移（换脸、长发出场），不可取。
+- 显存：432×240 / 3 步图内 static bufs 0.55 GiB、txt KV 缓存 690 MiB（368 token）、torch reserved 19.3 GiB，
+  加载后 device used 40.3/109.7 GiB，64 GB 专用显存绰绰有余。
+
+### 画质优先档扫参（上一版默认 288×168，RV2V 带参考图 `032fa073…`，`SWEEP_PUSH_FPS=60` 输入饱和 → 会话吞吐上限）
 
 所有配置均为 `static_text=1`、`static_mode=first`，指标为稳态 chunk 周期 / 输出帧率（8 帧/chunk）
 
@@ -148,15 +179,17 @@
 C:/cuiarm/ComfyUI_windows_portable/python_embeded/python.exe C:/Users/asus/WorkBuddy/2026-12-21-15-32-09/joyai-compat/run_joyai.py
 ```
 
-默认：`http://127.0.0.1:8081/`，**288×168**（宽高须为 24 的倍数），**2 步**，精确 KV store，
-`JOYOMNI_STATIC_TEXT_MODE=first`，输出节奏 30 fps，无 prompt enhancement。
+默认：`http://127.0.0.1:8081/`，**432×240**（宽高须为 24 的倍数），**3 步**，精确 KV store，
+`JOYOMNI_STATIC_TEXT_MODE=first`，输出节奏 30 fps（约 15 fps 吞吐，前端自动丢帧/排队），无 prompt enhancement。
 额外参数会**追加**在默认参数之后，因此只传一个 flag 即可覆盖：
 
 ```
-# 更接近 30fps 的档（288x168 不变，2 步 + 近似 store → 约 33 fps，画质下降）
-JOYOMNI_KVSTORE_APPROX=1 .../python.exe .../joyai-compat/run_joyai.py
-# 只想改分辨率（例如 336x192：约 22 fps；240x144 约 31 fps 但画质明显变差）
-.../python.exe .../joyai-compat/run_joyai.py --width 240 --height 144
+# 想更流畅：回到上一版 288x168 / 2 步档（约 27–29 fps，画质明显更软）
+.../python.exe .../joyai-compat/run_joyai.py --width 288 --height 168 --num-inference-steps 2
+# 432x240 想再快一点：2 步 → 约 17 fps，但会漂移（换脸/长发），不建议
+.../python.exe .../joyai-compat/run_joyai.py --num-inference-steps 2
+# 432x240 / 4 步：最接近 4 步动态 gold（约 14 fps）
+.../python.exe .../joyai-compat/run_joyai.py --num-inference-steps 4
 # 回到旧的 384x216 突破档（32 fps，但 zero 静态文本下编辑指令失效、1 步发虚、近似 store 发噪）
 JOYOMNI_STATIC_TEXT_MODE=zero JOYOMNI_KVSTORE_APPROX=1 JOYOMNI_KVSTORE_APPROX_1STEP=1 \
   .../python.exe .../joyai-compat/run_joyai.py --width 384 --height 216 --num-inference-steps 1
@@ -196,11 +229,14 @@ python bench_vae.py
 
 ## 已知限制与权衡
 
-- 默认档仍有损：288×168 + 2 步 + 精确 store + `first` 静态文本 + 静态 FP8。`first` 冻结的是 chunk 0 的真实 txt K/V，
-  省掉每步的文本流前向（约 −45% DiT），长视频里 txt 不再随画面自适应；`zero` 则完全不可用。
-- **30 fps 节奏 ≠ 30 fps 吞吐**：288×168 下 2 步精确每 chunk 要做 3 次 DiT 前向（2 去噪 + 1 store），
+- 默认档仍有损：432×240 + 3 步 + 精确 store + `first` 静态文本 + 静态 FP8。`first` 冻结的是 chunk 0 的真实 txt K/V，
+  省掉每步的文本流前向，长视频里 txt 不再随画面自适应，与 4 步动态 gold 的差距约 20 dB PSNR / mean_abs 9/255；
+  要到“gold 级”只能用 4 步动态文本（13.95 fps 左右或更慢，且每步都跑文本流）。
+- **吞吐换画质**：432×240 / 3 步每 chunk 约 0.54 s（≈15 fps），比 288×168 / 2 步的 ≈27–29 fps 慢一半；
+  30 fps 只是输出节奏，靠前端丢帧/排队平滑，实际画面节奏是 15 fps。要 ≥30 fps 只能用 288×168 以下 + 2 步（或更少步数/近似 store），
+  两者不可兼得（GPU 算力不随显存变大而增加）。
+- **30 fps 节奏 ≠ 30 fps 吞吐**（上一版）：288×168 下 2 步精确每 chunk 要做 3 次 DiT 前向（2 去噪 + 1 store），
   本机总 GPU 功约 0.30 s → 上限约 27 fps；要 ≥30 fps 得少一次前向（近似 store 或 1 步），都会明显降质。
-  实测 2 步精确 30 fps 在 288×168 不可达；240×144 能到 31 fps 但画质/构图稳定性变差（见上表）。
 - 624×360 / 2 步精确路径在本机仍只有约 7 fps（FP8 权重流式读取 + VAE 争抢）。
 - 极小分辨率（≤240×144）下模型构图会漂移（镜头持续推近或停在衣袍上不跟脸），不建议低于 288×168 当默认。
 - 之前 1 步近似 KV store 存入的是纯噪声输入算出的 K/V，长时漂移明显，已从默认档移除。

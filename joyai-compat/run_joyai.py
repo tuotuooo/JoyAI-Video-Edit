@@ -7,7 +7,7 @@ Defaults select the tuned quality-first profile: native ATen operator layer
 (replacing the compiled joyomni_ops + pure-Python shim), hand-written NVRTC
 fused CUDA kernels, FP8 image/text linear layers via cuBLASLt
 (torch._scaled_mm), whole-chunk CUDA Graph replay, cuDNN autotune for the VAE
-conv3d stack, 2-step inference with exact clean-KV store, static text-stream
+conv3d stack, 3-step inference with exact clean-KV store, static text-stream
 KV caching seeded from the real chunk-0 text pass, and no prompt enhancement.
 The operator layer is injected via PYTHONPATH before imports.
 """
@@ -57,12 +57,12 @@ ENV = {
     "JOYOMNI_NVRTC_KERNELS": "1",
     # cuDNN autotune for the causal VAE conv3d stack
     "JOYOMNI_CUDNN_BENCHMARK": "1",
-    # quality-first preset at a smaller working resolution (see README):
+    # quality-first preset at 432x240 (enabled by the 64 GB GPU carveout):
     # - static text stream: chunk 0 runs the full dynamic txt branch once and its
     #   real per-layer txt K/V is frozen for every later chunk (pure prompt-only
     #   zero-order cache makes the edit instruction ineffective -> mode=first)
-    # - 2 denoise steps + exact clean-KV store (no approximate store: at 2 steps
-    #   the last-step K/V is still noisy and visibly degrades the output)
+    # - 3 denoise steps + exact clean-KV store (2 steps at this resolution lets
+    #   identity/composition drift; exact store avoids the noisy last-step K/V)
     # - static FP8: single saturating cast, 42 dB vs dynamic, slightly faster
     "JOYOMNI_STATIC_TEXT": "1",
     "JOYOMNI_STATIC_TEXT_MODE": "first",
@@ -72,11 +72,12 @@ ENV = {
 
 DEFAULT_ARGS = [
     "--port", "8081",
-    # 288x168 (56% of the old 384x216 area) + 2 steps + exact KV store
-    # -> ~27 fps effective at ~0.30 s/chunk
-    "--width", "288",
-    "--height", "168",
-    "--num-inference-steps", "2",
+    # 432x240 (2.25x the pixels of the old 288x168 quality preset) + 3 steps
+    # + exact KV store -> ~15 fps effective at ~0.54 s/chunk; 3 steps keeps
+    # identity/composition locked to the 4-step dynamic gold (2 steps drifts)
+    "--width", "432",
+    "--height", "240",
+    "--num-inference-steps", "3",
     "--fps", "30",
     "--device", "cuda:0",
     "--vae-encode-device", "cuda:0",
@@ -150,7 +151,7 @@ def main() -> None:
     args = DEFAULT_ARGS + extra
     sys.argv = [str(ENTRY)] + args
     print("[compat] fast profile: native ATen ops + FP8 linear + CUDA Graph + NVRTC kernels")
-    print("[compat] quality preset: first-capture static text KV + 2-step + exact KV store + static FP8, 288x168 @30fps")
+    print("[compat] quality preset: first-capture static text KV + 3-step + exact KV store + static FP8, 432x240 @30fps")
     print(f"[compat] launch: {ENTRY} {' '.join(args)}")
     runpy.run_path(str(ENTRY), run_name="__main__")
 
