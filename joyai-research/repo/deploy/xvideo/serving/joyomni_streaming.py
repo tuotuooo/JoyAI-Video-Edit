@@ -23,11 +23,17 @@ from xvideo.serving.graph_runner import (
     GRAPH_WINDOW_CHUNKS,
     StreamingGraphRunner,
     graph_env_enabled,
+    kvstore_approx_1step_enabled,
     kvstore_approx_enabled,
 )
 from xvideo.utils import _dynamic_resize_from_bucket, seed_everything
 
 DEFAULT_REFERENCE_IMG_IV2V_BASESIZE = 768
+
+try:
+    import static_text as _static_text_mod
+except Exception:  # noqa: BLE001
+    _static_text_mod = None
 
 try:
     from torchvision.io import encode_jpeg as _tv_encode_jpeg
@@ -527,6 +533,7 @@ class JoyOmniV2VStreamingSession:
 
         self.streaming_cond_embeds: torch.Tensor | None = None
         self.last_chunk_profile: dict[str, Any] | None = None
+        self._static_text_steps = None
 
         self._encode_queue: queue.Queue[_ChunkJob | None] | None = None
         self._dit_queue: queue.Queue[_EncodedChunk | None] | None = None
@@ -655,7 +662,15 @@ class JoyOmniV2VStreamingSession:
                 if torch.device(device).type == "cuda":
                     torch.cuda.synchronize(device)
         self._clear_vae_feature_caches()
-        self.pipeline.transformer.reset_inference_kv_cache()
+        _tf = self.pipeline.transformer
+        _tf.reset_inference_kv_cache()
+        if _static_text_mod is not None:
+            try:
+                _static_text_mod.set_static_text_step(_tf, None)
+            except Exception:  # noqa: BLE001
+                pass
+        _tf._static_txt_kv_steps = None
+        self._static_text_steps = None
 
     @torch.no_grad()
     def _initialize(self, first_frame: Image.Image) -> None:
@@ -682,6 +697,24 @@ class JoyOmniV2VStreamingSession:
             )
             self.ref_image_kv_prefilled = True
 
+        self._static_text_steps = None
+        if _static_text_mod is not None and _static_text_mod.static_text_enabled():
+            tf = self.pipeline.transformer
+            sched = self.pipeline.scheduler
+            sched.set_timesteps(self.settings.num_inference_steps, device=self.device)
+            self._static_text_steps = _static_text_mod.build_static_text_kv(
+                tf, self.streaming_cond_embeds, sched.timesteps
+            )
+            tf._static_txt_kv_steps = self._static_text_steps
+            _n_kv = len(self._static_text_steps[0])
+            _shp = tuple(self._static_text_steps[0][0][0].shape)
+            print(
+                f"#####[STATIC-TEXT] cached txt KV: steps={len(self._static_text_steps)} "
+                f"layers={_n_kv} shape={_shp} "
+                f"({sum(t.numel() * t.element_size() for s in self._static_text_steps for kv in s for t in kv) / 2**20:.0f} MiB)",
+                flush=True,
+            )
+
         self._maybe_prepare_graph_runner()
 
         self.initialized = True
@@ -692,6 +725,12 @@ class JoyOmniV2VStreamingSession:
         prompt = f"<|im_start|>user\n<image>\n{self.prompt}<|im_end|>\n"
 
         max_sequence_length = self.settings.max_sequence_length or int(self.cfg.text_token_max_length)
+        # Compat knob: truncate the text conditioning to its last N tokens.
+        # The instruction sits at the tail of the prompt, so this drops most of
+        # the anchor-image vision tokens and cuts the DiT text stream cost.
+        _prompt_cap = int(os.environ.get("JOYOMNI_PROMPT_MAX_TOKENS", "0") or 0)
+        if _prompt_cap > 0:
+            max_sequence_length = min(int(max_sequence_length), _prompt_cap)
         prompt_embeds, _ = self.pipeline.encode_prompt(
             prompt=[prompt],
             images=[prompt_image],
@@ -862,7 +901,8 @@ class JoyOmniV2VStreamingSession:
             self._ref_kv_tokens(),
             int(self.settings.max_temporal_ids or 0),
             int(self.settings.num_inference_steps),
-            int(kvstore_approx_enabled()),
+            int(kvstore_approx_enabled()) + 2 * int(kvstore_approx_1step_enabled()),
+            int(getattr(self, "_static_text_steps", None) is not None),
         )
 
     def _maybe_prepare_graph_runner(self) -> None:
@@ -951,6 +991,8 @@ class JoyOmniV2VStreamingSession:
         active_chunk_id: int,
     ) -> torch.Tensor:
         profile["graph_path"] = 1
+        if self._static_text_steps is not None:
+            runner.load_static_txt_kv(self._static_text_steps, id(self._static_text_steps))
         runner.in_ref_latent.copy_(ref_chunk_latent.to(self.target_dtype))
         started = self._timer_start(self.device)
         runner.in_noise.copy_(current_chunk_latents.to(self.target_dtype))
@@ -1070,7 +1112,7 @@ class JoyOmniV2VStreamingSession:
         approx_store = (
             kvstore_approx_enabled()
             and self.settings.store_clean_self_only
-            and len(timesteps_for_chunk) >= 2  # 1-step input is pure noise
+            and (len(timesteps_for_chunk) >= 2 or kvstore_approx_1step_enabled())
         )
         last_step_idx = len(timesteps_for_chunk) - 1
         chunk_tokens = self.latent_h * self.latent_w * self.chunk_size
@@ -1099,6 +1141,11 @@ class JoyOmniV2VStreamingSession:
                     writer_active = approx_store and step_idx == last_step_idx
                     if writer_active:
                         self.pipeline.transformer._graph_kv_writer = _approx_kv_writer
+                    _static_on = self._static_text_steps is not None
+                    if _static_on:
+                        _static_text_mod.set_static_text_step(
+                            self.pipeline.transformer, self._static_text_steps[step_idx]
+                        )
                     try:
                         noise_pred = self.pipeline.transformer(
                             hidden_states=latent_model_input,
@@ -1118,10 +1165,13 @@ class JoyOmniV2VStreamingSession:
                             kv_cache_chunk_id=active_chunk_id,
                             kv_cache_selected_chunk_ids=cache_memory_ids,
                             kv_cache_pre_rope=True,
+                            skip_text_stream=_static_on,
                         )[0]
                     finally:
                         if writer_active:
                             self.pipeline.transformer._graph_kv_writer = None
+                        if _static_on:
+                            _static_text_mod.set_static_text_step(self.pipeline.transformer, None)
                     self._timer_record(profile, "dit_forward_cond_s", started)
 
                 sample_for_step = current_chunk_latents.clone()

@@ -34,6 +34,7 @@ async def main() -> None:
     ap.add_argument("--timeout", type=float, default=120.0)
     ap.add_argument("--detection", default="off")
     ap.add_argument("--no-ref", action="store_true", help="run plain V2V without ref image")
+    ap.add_argument("--steps", type=int, default=1, help="num_inference_steps sent in start payload")
     args = ap.parse_args()
 
     import websockets
@@ -80,7 +81,7 @@ async def main() -> None:
             "prompt": "将我替换为参考图片中的角色。",
             "width": w,
             "height": h,
-            "num_inference_steps": 2,
+            "num_inference_steps": args.steps,
             "use_pe": False,
             "detection_mode": args.detection,
             "seed": 42,

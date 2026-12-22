@@ -14,6 +14,9 @@ GRAPH_ENV = "JOYOMNI_CUDA_GRAPH"
 # latent.  Saves one img-only DiT pass per chunk (~10-15% of DiT time) at the
 # cost of storing slightly noisy K/V.  Off by default; A/B before enabling.
 KVSTORE_APPROX_ENV = "JOYOMNI_KVSTORE_APPROX"
+# Allow the same approximation with a single denoise step (input is pure
+# noise, so the cached K/V is noisy): experimental, off by default.
+KVSTORE_APPROX_1STEP_ENV = "JOYOMNI_KVSTORE_APPROX_1STEP"
 
 # The captured graph's KV pool is laid out as exactly [sink, prev1(, ref)]:
 # an eager window [0, k-1, k] of this length is the only shape it can serve.
@@ -26,6 +29,10 @@ def graph_env_enabled() -> bool:
 
 def kvstore_approx_enabled() -> bool:
     return os.environ.get(KVSTORE_APPROX_ENV, "0").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def kvstore_approx_1step_enabled() -> bool:
+    return os.environ.get(KVSTORE_APPROX_1STEP_ENV, "0").strip().lower() in {"1", "true", "yes", "on"}
 
 
 class StreamingGraphRunner:
@@ -96,6 +103,26 @@ class StreamingGraphRunner:
         self.kvstore_approx = kvstore_approx_enabled()
         self.bound_token: Optional[int] = None
         self.last_graph_chunk = -(10 ** 9)
+        # Static-text mode: runner-owned copies of the per-(step, layer) txt
+        # K/V so a captured graph can be reused across sessions by just
+        # copying new prompt cache values into these buffers.
+        self.static_txt_steps: Optional[list] = None
+        self._static_kv_sig: Any = None
+
+    def load_static_txt_kv(self, steps: list, sig: Any = None) -> bool:
+        """Copy a session's cached txt K/V into the graph's static buffers."""
+        if self.static_txt_steps is None:
+            return False
+        if sig is not None and self._static_kv_sig == sig:
+            return True
+        if len(steps) != len(self.static_txt_steps):
+            raise RuntimeError("static txt KV step count mismatch with captured graph")
+        for dst_step, src_step in zip(self.static_txt_steps, steps):
+            for (dk, dv), (sk, sv) in zip(dst_step, src_step):
+                dk.copy_(sk)
+                dv.copy_(sv)
+        self._static_kv_sig = sig
+        return True
 
     def _pool_assembler(self, layer_idx, *, device, dtype, cached_freqs_cis=None):
         return self.pool_k[layer_idx], self.pool_v[layer_idx]
@@ -111,6 +138,17 @@ class StreamingGraphRunner:
         t0 = time.time()
         mem_pool = torch.cuda.graph_pool_handle()
         torch.cuda.synchronize(self.device)
+        _src_static = getattr(tf, "_static_txt_kv_steps", None)
+        if _src_static is not None and self.static_txt_steps is None:
+            self.static_txt_steps = [
+                [(k.clone(), v.clone()) for (k, v) in step_kv] for step_kv in _src_static
+            ]
+            self._static_kv_sig = None
+        static_on = self.static_txt_steps is not None
+
+        def _set_blocks(step_kv):
+            for i, block in enumerate(tf.double_blocks):
+                block._static_txt_kv = None if step_kv is None else step_kv[i]
 
         def run_denoise():
             with self.autocast_ctx():
@@ -127,6 +165,7 @@ class StreamingGraphRunner:
                         kv_cache_chunk_id=None,
                         kv_cache_selected_chunk_ids=[],
                         kv_cache_pre_rope=True,
+                        skip_text_stream=static_on,
                     )[0]
 
         def run_store():
@@ -158,7 +197,10 @@ class StreamingGraphRunner:
         # With a single denoise step the last pass runs on pure noise, so its
         # K/V is a poor stand-in for clean-latent K/V: only approximate when
         # there are >= 2 steps (last input is then already mostly denoised).
-        use_approx = bool(self.kvstore_approx and len(ts_vals) >= 2)
+        use_approx = bool(
+            self.kvstore_approx
+            and (len(ts_vals) >= 2 or kvstore_approx_1step_enabled())
+        )
 
         def run_full():
             lat32 = self.in_noise.to(torch.float32)
@@ -168,6 +210,8 @@ class StreamingGraphRunner:
             for i, (t_val, dt) in enumerate(zip(ts_vals, dt_vals)):
                 self.in_latent.copy_(lat32.to(self.dtype))
                 self.in_timestep.fill_(t_val)
+                if static_on:
+                    _set_blocks(self.static_txt_steps[i])
                 # Approx mode: the last denoise pass already computes pre-rope
                 # img K/V for this chunk, so capture it into the stage buffers
                 # instead of paying for a separate run_store() pass.
@@ -175,6 +219,8 @@ class StreamingGraphRunner:
                     tf._graph_kv_writer = self._stage_writer
                 pred = run_denoise()
                 tf._graph_kv_writer = None
+                if static_on:
+                    _set_blocks(None)
                 lat32 = lat32 + pred.to(torch.float32) * dt
             if not use_approx:
                 self.in_store_latent.copy_(lat32.to(self.dtype))

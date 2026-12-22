@@ -400,6 +400,13 @@ class MMDoubleStreamBlock(nn.Module):
             q = img_q
             k = img_k
             v = img_v
+            # Static-text mode: cached txt K/V (computed once per timestep) is
+            # appended to the keys/values; attention over the key set is
+            # order-invariant so the img rows are unaffected by the placement.
+            _static_txt_kv = getattr(self, "_static_txt_kv", None)
+            if _static_txt_kv is not None:
+                k = torch.cat((k, _static_txt_kv[0]), dim=1)
+                v = torch.cat((v, _static_txt_kv[1]), dim=1)
         else:
             q = torch.cat((img_q, txt_q), dim=1)
             k = torch.cat((img_k, txt_k), dim=1)

@@ -4,9 +4,10 @@ Usage:
   python run_joyai.py [extra JoyAI args]
 
 Defaults select the tuned fast profile: native ATen operator layer (replacing the
-compiled joyomni_ops + pure-Python shim), FP8 image/text linear layers via
-cuBLASLt (torch._scaled_mm), whole-chunk CUDA Graph replay, cuDNN autotune for
-the VAE conv3d stack, and no prompt enhancement.
+compiled joyomni_ops + pure-Python shim), hand-written NVRTC fused CUDA kernels,
+FP8 image/text linear layers via cuBLASLt (torch._scaled_mm), whole-chunk CUDA
+Graph replay, cuDNN autotune for the VAE conv3d stack, static text-stream KV
+caching, 1-step inference with approximate KV store, and no prompt enhancement.
 The operator layer is injected via PYTHONPATH before imports.
 """
 
@@ -47,19 +48,31 @@ ENV = {
     # native_ops.py replaces the Python shim with fused ATen kernels
     "JOYOMNI_NATIVE_OPS": "1",
     "JOYOMNI_NATIVE_FP8": "1",
+    # single saturating cast instead of per-linear dynamic amax rescale; A/B vs
+    # dynamic on 57 frames: 42.1 dB PSNR / mean abs diff 1.2/255, +4-5% fps
+    "JOYOMNI_FP8_STATIC": "1",
     # hand-written CUDA kernels JIT-compiled through NVRTC (fused LN+modulate,
     # QK-norm+RoPE, cached-KV RoPE, add-gate)
     "JOYOMNI_NVRTC_KERNELS": "1",
     # cuDNN autotune for the causal VAE conv3d stack
     "JOYOMNI_CUDNN_BENCHMARK": "1",
+    # breakthrough throughput preset (approximate, see README):
+    # - static text stream: cache per-timestep txt K/V once per session and skip
+    #   the whole txt branch in every denoise forward
+    # - 1-step inference reuses the last (only) denoise pass K/V for the clean
+    #   KV store instead of a separate img-only store forward
+    "JOYOMNI_STATIC_TEXT": "1",
+    "JOYOMNI_KVSTORE_APPROX": "1",
+    "JOYOMNI_KVSTORE_APPROX_1STEP": "1",
 }
 
 DEFAULT_ARGS = [
     "--port", "8081",
-    "--width", "624",
-    "--height", "360",
-    "--num-inference-steps", "2",
-    "--fps", "24",
+    # 384x216 (16:9, 144 img tokens) + 1 denoise step -> ~34 fps streaming
+    "--width", "384",
+    "--height", "216",
+    "--num-inference-steps", "1",
+    "--fps", "30",
     "--device", "cuda:0",
     "--vae-encode-device", "cuda:0",
     "--vae-decode-device", "cuda:0",
@@ -127,10 +140,12 @@ def main() -> None:
 
     uvicorn.run = _run_with_asyncio
 
+    # extra args are appended so a single flag (e.g. --width 432) overrides the default
     extra = sys.argv[1:]
-    args = extra if extra else DEFAULT_ARGS
+    args = DEFAULT_ARGS + extra
     sys.argv = [str(ENTRY)] + args
-    print("[compat] fast profile: native ATen ops + FP8 linear + CUDA Graph + cuDNN autotune")
+    print("[compat] fast profile: native ATen ops + FP8 linear + CUDA Graph + NVRTC kernels")
+    print("[compat] breakthrough preset: static text KV + 1-step + approx KV store + static FP8, 384x216 @30fps")
     print(f"[compat] launch: {ENTRY} {' '.join(args)}")
     runpy.run_path(str(ENTRY), run_name="__main__")
 
