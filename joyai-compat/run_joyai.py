@@ -68,17 +68,32 @@ ENV = {
     "JOYOMNI_STATIC_TEXT_MODE": "first",
     "JOYOMNI_KVSTORE_APPROX": "0",
     "JOYOMNI_KVSTORE_APPROX_1STEP": "0",
+    # VAE in fp16 instead of bf16: same speed (tensor cores), decode error vs fp32
+    # drops 59.4 -> 68.4 dB and encode latent diff 10x smaller; training config
+    # also uses fp16 for the VAE.
+    "JOYOMNI_VAE_PRECISION": "fp16",
+    # browser uplink JPEG quality tier ("高"/auto-high was 0.6)
+    "JOYOMNI_UI_UPLINK_QUALITY": "0.92",
+    # crisp enlargement before JPEG: 2x bicubic + mild unsharp mask (45%)
+    "JOYOMNI_POST_SCALE": "2",
+    "JOYOMNI_POST_USM": "45",
 }
 
 DEFAULT_ARGS = [
     "--port", "8081",
-    # 432x240 (2.25x the pixels of the old 288x168 quality preset) + 3 steps
-    # + exact KV store -> ~15 fps effective at ~0.54 s/chunk; 3 steps keeps
-    # identity/composition locked to the 4-step dynamic gold (2 steps drifts)
-    "--width", "432",
-    "--height", "240",
+    # 576x336 (1.78x the pixels of 432x240; the 456-528x288 sizes drift/break)
+    # + 3 steps + exact KV store -> ~8 fps effective at ~1.0 s/chunk. 2 steps at
+    # this size drifts (identity/colour change), so 3 steps is the minimum.
+    "--width", "576",
+    "--height", "336",
     "--num-inference-steps", "3",
     "--fps", "30",
+    # clarity transport: MJPEG both ways (no x264 smearing) at high JPEG quality
+    # (the UI's 20/40/60 tiers resolved to q60; 92 dB-vs-raw is ~+4 dB over 60 and
+    # ~+8 dB over the h264 crf20 downlink the browser would otherwise pick)
+    "--output-quality", "92",
+    "--downlink-codec", "mjpeg",
+    "--uplink-codec", "mjpeg",
     "--device", "cuda:0",
     "--vae-encode-device", "cuda:0",
     "--vae-decode-device", "cuda:0",
@@ -151,7 +166,7 @@ def main() -> None:
     args = DEFAULT_ARGS + extra
     sys.argv = [str(ENTRY)] + args
     print("[compat] fast profile: native ATen ops + FP8 linear + CUDA Graph + NVRTC kernels")
-    print("[compat] quality preset: first-capture static text KV + 3-step + exact KV store + static FP8, 432x240 @30fps")
+    print("[compat] quality preset: first-capture static text KV + 3-step + exact KV store + static FP8, 576x336 @30fps (2x post upscale + mild USM, MJPEG q92 both ways, VAE fp16)")
     print(f"[compat] launch: {ENTRY} {' '.join(args)}")
     runpy.run_path(str(ENTRY), run_name="__main__")
 

@@ -268,6 +268,10 @@ class JoyOmniRuntime:
         log_mode()
 
         cfg = ExpConfig()
+        # env-gated override (default bf16): e.g. JOYOMNI_VAE_PRECISION=fp32 for lossless VAE math
+        _vae_prec = os.environ.get("JOYOMNI_VAE_PRECISION", "").strip().lower()
+        if _vae_prec:
+            cfg.vae_precision = _vae_prec
         if vae_ckpt is not None:
             cfg.vae_arch_config["pretrained"] = vae_ckpt
         if text_encoder_ckpt is not None:
@@ -1935,6 +1939,27 @@ class JoyOmniV2VStreamingSession:
             .permute(1, 2, 3, 0)
             .contiguous()
         )
+        # env-gated output post-process (default off): integer upscale + unsharp mask
+        # in 0..255 space before JPEG encoding -> crisper enlargement in the browser
+        _post_scale = int(os.environ.get("JOYOMNI_POST_SCALE", "1") or 1)
+        _post_usm = float(os.environ.get("JOYOMNI_POST_USM", "0") or 0)
+        if _post_scale > 1 or _post_usm > 0:
+            _pc = torch.nn.functional
+            _x = frames_u8.to(torch.float32).permute(0, 3, 1, 2).contiguous()  # (T,C,H,W)
+            if _post_scale > 1:
+                _x = _pc.interpolate(
+                    _x, scale_factor=float(_post_scale), mode="bicubic", align_corners=False
+                ).clamp_(0, 255)
+            if _post_usm > 0:
+                _c = _x.shape[1]
+                _k = torch.tensor(
+                    [[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]],
+                    device=_x.device, dtype=_x.dtype,
+                ).view(1, 1, 3, 3) / 16.0
+                _blur = _pc.conv2d(_x, _k.repeat(_c, 1, 1, 1), padding=1, groups=_c)
+                _x = (_x + (_post_usm / 100.0) * (_x - _blur)).clamp_(0, 255)
+            frames_u8 = _x.round_().to(torch.uint8).permute(0, 2, 3, 1).contiguous()
+            del _x
         if self.runtime.lossless_output or self.settings.output_codec == "h264":
             return list(frames_u8.cpu().numpy())
 

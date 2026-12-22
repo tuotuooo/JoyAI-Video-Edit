@@ -85,7 +85,16 @@ WS_SEND_TIMEOUT_S = 10.0
 _INDEX_HTML_PATH = Path(__file__).resolve().parents[2] / "static" / "index.html"
 
 def _load_index_html() -> str:
-    return _INDEX_HTML_PATH.read_text(encoding="utf-8")
+    html = _INDEX_HTML_PATH.read_text(encoding="utf-8")
+    # env-gated (default off): raise the browser's uplink JPEG quality tier.
+    # The UI hardcodes 0.6 for "high"/auto-high; JOYOMNI_UI_UPLINK_QUALITY=0.92
+    # rewrites that tier so the model sees a cleaner input frame.
+    _upq = os.environ.get("JOYOMNI_UI_UPLINK_QUALITY", "").strip()
+    if _upq:
+        html = html.replace("uplink_quality: 0.6,", f"uplink_quality: {_upq},")
+        html = html.replace("return upAutoHigh ? 0.6 : 0.4;", f"return upAutoHigh ? {_upq} : 0.4;")
+        html = html.replace('data-upq="0.6"', f'data-upq="{_upq}"')
+    return html
 
 def _decode_image(data: bytes) -> Image.Image:
     with Image.open(io.BytesIO(data)) as image:

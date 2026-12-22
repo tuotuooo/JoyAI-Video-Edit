@@ -67,7 +67,8 @@ async def main() -> None:
         jpegs.append(b.getvalue())
 
     sid = uuid.uuid4().hex
-    state = {"granted": False, "started": False, "binary": 0, "binary_bytes": 0, "json": []}
+    state = {"granted": False, "started": False, "binary": 0, "binary_bytes": 0, "json": [],
+             "last_fn": None, "last_size": None, "last_bytes": 0}
     t0 = time.time()
 
     async with websockets.connect(f"ws://127.0.0.1:{args.port}/ws", max_size=None, open_timeout=30) as ws:
@@ -108,6 +109,11 @@ async def main() -> None:
                     if isinstance(msg, (bytes, bytearray)):
                         state["binary"] += 1
                         state["binary_bytes"] += len(msg)
+                        state["last_bytes"] = len(msg)
+                        try:
+                            state["last_size"] = Image.open(io.BytesIO(msg)).size
+                        except Exception:
+                            state["last_size"] = None
                         if state["binary"] in (1, 5, 10, 20):
                             print(f"[smoke] binary #{state['binary']} {len(msg)}B at +{time.time() - t0:.1f}s "
                                   f"hdr={bytes(msg[:16])!r}")
@@ -159,7 +165,8 @@ async def main() -> None:
         stask.cancel()
         rtask.cancel()
         print(f"[smoke] RESULT: started={state['started']} binary_frames={state['binary']} "
-              f"bytes={state['binary_bytes']} elapsed={time.time() - t0:.1f}s")
+              f"bytes={state['binary_bytes']} frame_size={state['last_size']} "
+              f"last_bytes={state['last_bytes']} elapsed={time.time() - t0:.1f}s")
         if state["binary"] == 0:
             sys.exit(2)
 

@@ -120,6 +120,8 @@ def run_config(runtime, cfg: dict, src_frames: list[Image.Image], out_root: Path
     os.environ["JOYOMNI_PROMPT_MAX_TOKENS"] = str(int(cfg.get("prompt_tokens", 0)))
     os.environ["JOYOMNI_STATIC_TEXT"] = str(int(cfg.get("static_text", 0)))
     os.environ["JOYOMNI_STATIC_TEXT_MODE"] = str(cfg.get("static_mode", "zero"))
+    runtime.output_quality = int(cfg.get("output_quality", 60))
+    runtime.lossless_output = bool(cfg.get("lossless", 0))
     w, h, steps = int(cfg["w"]), int(cfg["h"]), int(cfg["steps"])
     chunks = int(cfg.get("chunks", 8))
     name = cfg["name"]
@@ -167,7 +169,10 @@ def run_config(runtime, cfg: dict, src_frames: list[Image.Image], out_root: Path
             if txt_len < 0 and getattr(session, "streaming_cond_embeds", None) is not None:
                 txt_len = int(session.streaming_cond_embeds.shape[1])
             for j, data in enumerate(r.jpegs or []):
-                (local / f"c{ci:02d}_f{j}.jpg").write_bytes(data)
+                if isinstance(data, np.ndarray):
+                    Image.fromarray(data).save(local / f"c{ci:02d}_f{j}.png")
+                else:
+                    (local / f"c{ci:02d}_f{j}.jpg").write_bytes(data)
             profile_rows.append(r.profile)
             print(f"[qe] {name} chunk={ci} frames={len(r.jpegs or [])} "
                   f"dit={float(r.profile.get('dit_denoise_s', 0)):.3f} "
@@ -182,6 +187,7 @@ def run_config(runtime, cfg: dict, src_frames: list[Image.Image], out_root: Path
     print(f"[qe] {name}: done chunks={len(profile_rows)} txt_len={txt_len} "
           f"dit={dit:.3f}s dec={dec:.3f}s init={time.time() - t0 - sum(1 for _ in profile_rows):.0f}s", flush=True)
     return {"name": name, "w": w, "h": h, "steps": steps, "txt_len": txt_len,
+            "output_quality": int(cfg.get("output_quality", 60)),
             "prompt_tokens": cfg.get("prompt_tokens", 0), "approx": cfg.get("approx", 0),
             "approx1": cfg.get("approx1", 0), "static_text": cfg.get("static_text", 0),
             "dit_s": round(dit, 3), "dec_s": round(dec, 3)}
@@ -200,6 +206,8 @@ def load_frames(out_root: Path, name: str) -> list[tuple[int, int, np.ndarray]]:
 
 def compare(out_root: Path, ref_name: str, names: list[str], ref_w: int, ref_h: int) -> None:
     ref = load_frames(out_root, ref_name)
+    if not ref:
+        return
     ref_by = {(ci, fi): arr for ci, fi, arr in ref}
     print(f"[qe] sharpness ref {ref_name}: {statistics.mean(sharpness(a) for _, _, a in ref):.2f}", flush=True)
     for name in names:

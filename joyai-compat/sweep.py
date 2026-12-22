@@ -181,6 +181,8 @@ def main() -> None:
         warmup_width=int(configs[0]["w"]),
     )
     print(f"[sweep] load_s={time.time() - t0:.1f}", flush=True)
+    if os.environ.get("SWEEP_OUTPUT_QUALITY"):
+        runtime.output_quality = int(os.environ["SWEEP_OUTPUT_QUALITY"])
     frames_cache: dict = {}
     out = []
     for cfg in configs:

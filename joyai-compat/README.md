@@ -14,18 +14,20 @@
    （`zero` 模式只用 prompt embedding 做零阶缓存，编辑指令会失效，已弃用）。
 6. **精确 KV store**（`JOYOMNI_KVSTORE_APPROX=0`）：2 步去噪后再跑一次 img-only store 前向写入 clean K/V。
    近似 store（复用最后一步去噪的 K/V）在 2 步下最后一步输入噪声仍很大（sigma≈0.84），画质明显变差，默认关闭。
-7. **高画质档工作点**（64 GB 专用显存生效后的默认）：432×240（288×168 的 2.25 倍像素）+ 3 步 + 精确 store
-   + first 捕获静态文本，吞吐约 15 fps（30 fps 节奏由前端自适应丢帧/队列播放）；3 步才能把人脸/构图/服装
-   锁定到 4 步动态文本 gold 的水平（2 步在高分辨率下会漂移）。上一版 288×168 / 2 步档（约 27 fps）仍可用
-   参数覆盖切回。
+7. **清晰度档工作点（最新默认）**：576×336 + 3 步 + 精确 store + first 静态文本（吞吐约 8 fps），
+   外加“清晰度增强包”：下行/上行强制 MJPEG（避开浏览器默认的 H.264 crf20，比 JPEG q92 低约 8 dB）、
+   JPEG 输出质量 60→92、浏览器上行 JPEG 质量 0.6→0.92、VAE 由 bf16 改 fp16（同速、解码误差对 fp32 从 59.4→68.4 dB）、
+   输出端 2x 双三次放大 + 轻微 USM 锐化（45%，输出 1152×672）。更低/更快的档位见“使用”。
 
 ## 当前状态（已验证）
 
-- 官方服务跑在 **`http://127.0.0.1:8081/`**，默认即高画质档：
-  `432×240`、`--num-inference-steps 3`、`--fps 30`、`JOYOMNI_STATIC_TEXT_MODE=first`、
-  `JOYOMNI_KVSTORE_APPROX=0`；启动日志会打印
-  `img=fp8 (40/40), txt=fp8 (40/40)`、`STATIC-TEXT cached txt KV ...`（chunk 0 结束后还有
-  `STATIC-TEXT captured real txt KV from chunk0: steps=3 ...`）、`#####[GRAPH] captured whole-chunk graph ... (approx_kvstore=0)`。
+- 官方服务跑在 **`http://127.0.0.1:8081/`**，默认即清晰度档：
+  `576×336`、`--num-inference-steps 3`、`--fps 30`、`--output-quality 92`、`--downlink-codec mjpeg`、
+  `--uplink-codec mjpeg`、`JOYOMNI_STATIC_TEXT_MODE=first`、`JOYOMNI_KVSTORE_APPROX=0`、
+  `JOYOMNI_VAE_PRECISION=fp16`、`JOYOMNI_UI_UPLINK_QUALITY=0.92`、`JOYOMNI_POST_SCALE=2`、`JOYOMNI_POST_USM=45`；
+  启动日志会打印 `img=fp8 (40/40), txt=fp8 (40/40)`、`STATIC-TEXT cached txt KV ...`
+  （chunk 0 结束后还有 `STATIC-TEXT captured real txt KV from chunk0: steps=3 ...`）、
+  `#####[GRAPH] captured whole-chunk graph ... (approx_kvstore=0)`。
 - 新增文件：
   - `static_text.py`：静态文本 KV 构建（`build_static_text_kv`）、按步设置（`set_static_text_step`）与
     chunk 0 真实 K/V 捕获（`reset_txt_capture` / `collect_txt_capture`，`JOYOMNI_STATIC_TEXT_MODE=first`）。
@@ -36,13 +38,20 @@
   - `fused_kernels.py` / `nvrtc_rt.py` / `test_fused_kernels.py`：NVRTC 内核与数值校验。
   - `bench_vae.py`：VAE encode/decode/pseudo 的 eager vs CUDA Graph 微基准（数值一致，单次 −20~40%，
     但当前瓶颈在 DiT 总 GPU 功，未接入生产）。
+  - `bench_vae_prec.py`：同一真实 latent 下 VAE 在 fp32/fp16/bf16 的解码/编码误差与耗时对比。
+  - `smoke_ws.py`：连服务端 websocket 的端到端 RV2V 冒烟（打印 `started` 编码器、帧尺寸与字节数）。
+  - `bench_ws.py`：模拟浏览器的持续推帧 websocket 吞吐基准（`--seconds/--warmup/--fps`，打印稳态 chunk 周期、
+    输出帧率、输出帧尺寸与平均字节数）。
   - `bench.py`：单配置端到端流式基准；`quality_ab.py`：KV 近似 A/B。
 - 对官方文件的必要侵入（全部由环境变量开关控制，默认值见下）：
   - `xvideo/models/dit/dit.py`：`MMDoubleStreamBlock` 的 `skip_text_stream` 分支支持追加 `_static_txt_kv`；
     动态文本路径按需记录每层 txt K/V（`_txt_kv_capture`）。
   - `xvideo/serving/graph_runner.py`：静态文本缓冲 + 1-step 近似开关 + 图内 capture 逻辑。
   - `xvideo/serving/joyomni_streaming.py`：会话级静态文本缓存 + chunk 0 真实 txt K/V 捕获 +
-    `JOYOMNI_PROMPT_MAX_TOKENS` + 近似开关。
+    `JOYOMNI_PROMPT_MAX_TOKENS` + 近似开关；`JOYOMNI_VAE_PRECISION` 覆盖 VAE 精度（默认 bf16 不变）；
+    `_pack_decoded_pixels` 内 env-gated 输出后处理（`JOYOMNI_POST_SCALE` / `JOYOMNI_POST_USM`，默认关闭）。
+  - `xvideo/serving/serve_joyomni_streaming.py`：`_load_index_html` 内 env-gated 上行 JPEG 质量档位改写
+    （`JOYOMNI_UI_UPLINK_QUALITY`，默认关闭）。
   - `deploy/joyomni_ops/joyomni_ops/__init__.py`：早已替换为兼容 shim（原件备份 `.orig`）。
 - 运行时：ARM64 ComfyUI portable，PyTorch 2.16.0.dev+cu134，RTX Spark N1X（Blackwell sm_121，48 SM，
   统一内存 128 GB；专用 GPU 显存经 NVIDIA App 设为 64 GB 后 CUDA 可寻址 109.7 GiB），无 triton / flash_attn / sageattention。
@@ -50,7 +59,37 @@
 
 ## 性能实测
 
-### 高画质档扫参（当前默认 432×240 / 3 步，RV2V 带参考图 `032fa073…`，`SWEEP_PUSH_FPS=60` 输入饱和 → 会话吞吐上限）
+### 清晰度档扫参（当前默认 576×336 / 3 步 + 清晰度增强包，RV2V 带参考图 `032fa073…`）
+
+第 14 轮把默认提到 432×240 / 3 步后，第 15 轮继续挖清晰度（`sweep_q15.log`：`SWEEP_PUSH_FPS=60` 输入饱和，
+`SWEEP_OUTPUT_QUALITY=92`，开启 2x 放大 + USM 45 + VAE fp16 + 上行 0.92）：
+
+| 配置（均 3 步 / first 静态文本） | 输出尺寸（2x 后） | dit_s | vae_enc | vae_dec | pseudo | chunk 周期 | 输出帧率 |
+|---|---|---|---|---|---|---|---|
+| 432×240（上一版默认） | 864×480 | 0.561 | 0.169 | 0.274 | 0.045 | 0.578 s | 13.85 fps |
+| 528×264 | 1056×528 | 0.716 | 0.191 | 0.306 | 0.059 | 0.739 s | 10.83 fps |
+| **576×336（新默认）** | **1152×672** | 1.019 | 0.225 | 0.368 | 0.082 | **1.003 s** | **7.97 fps** |
+
+清晰度各项拆解（同一份 lossless 原始帧 / 同一真实 latent 上测量，不混入 run 间随机差异）：
+
+- **输出编码**（`qe10raw/enc_eval`，432×240 25 帧，PSNR vs 无损原始帧）：
+  JPEG q60 40.0 dB / q92 44.3 dB / q95 45.4 dB / q100 48.4 dB（4:4:4 q92 46.4 dB）；
+  **H.264 veryfast zerolatency crf20 仅 36.0 dB、crf15 38.4 dB**（还低于原始帧清晰度 3.08→2.98）。
+  浏览器支持 WebCodecs 时原默认会走 h264 下行/上行，这是此前最大的画质漏损；现在 `--downlink-codec mjpeg
+  --uplink-codec mjpeg --output-quality 92` 强制 MJPEG q92，且 UI 上行 JPEG 质量 0.6→0.92。
+- **VAE 精度**（`bench_vae_prec.log`，真实首帧 latent，432×240）：
+  decode 相对 fp32 —— fp16 68.40 dB（mean_abs 0.009/255，120.1 ms）vs **bf16 59.44 dB**（0.070/255，117.8 ms）；
+  encode latent 相对 fp32 —— fp16 mean_abs 0.0019 vs **bf16 0.0220（差 10 倍）**；fp32 decode 178.0 ms。
+  训练配置本身用 fp16 VAE → 改为 fp16 同速且更准。
+- **分辨率**：456×264、480×240/264/288、504×288、528×288 模型都会跑偏（构图/身份漂移、只剩帽子、双头等，
+  `qe11`/`qe12`/`qe14` 已排除，不是会话顺序问题）；**576×336 与 528×264 输出正常且细节明显更多**
+  （对比图 `qe14/clarity_face.png` / `clarity_full.png`）；576×336 用 2 步会换帽/身份漂移（`qe14/r576_s2_first`），
+  必须 3 步。
+- **输出端放大+锐化**：`JOYOMNI_POST_SCALE=2` 双三次 + `JOYOMNI_POST_USM=45` 轻微 USM，模拟浏览器显示
+  （`qe10raw/disp_face.png`）：浏览器的 4x 双线性放大明显发糊，预放大 2x+轻锐化后 1:1 显示更清晰，眉/眼/唇/帽檐
+  无可见光晕。USM 80%/150% 会出现边缘光晕与噪点，不采用。
+
+### 高画质档扫参（上一版默认 432×240 / 3 步，RV2V 带参考图 `032fa073…`，`SWEEP_PUSH_FPS=60` 输入饱和 → 会话吞吐上限）
 
 NVIDIA App 把专用 GPU 显存 8 → 64 GB（UMA carveout，需重启）后，CUDA 可寻址总量 102 → 109.7 GiB，
 但计算吞吐不变（显存多 ≠ 算力多），所以“提画质”= 提高分辨率 / 步数，代价是 fps 下降。
@@ -179,17 +218,20 @@ gold = 同分辨率 4 步动态文本 + 精确 store，`qe8/gold{288,336,384,432
 C:/cuiarm/ComfyUI_windows_portable/python_embeded/python.exe C:/Users/asus/WorkBuddy/2026-12-21-15-32-09/joyai-compat/run_joyai.py
 ```
 
-默认：`http://127.0.0.1:8081/`，**432×240**（宽高须为 24 的倍数），**3 步**，精确 KV store，
-`JOYOMNI_STATIC_TEXT_MODE=first`，输出节奏 30 fps（约 15 fps 吞吐，前端自动丢帧/排队），无 prompt enhancement。
+默认：`http://127.0.0.1:8081/`，**576×336**（宽高须为 24 的倍数；456–528×288 等尺寸模型会跑偏），**3 步**，精确 KV store，
+`JOYOMNI_STATIC_TEXT_MODE=first`，输出节奏 30 fps（约 8 fps 吞吐，前端自动丢帧/排队），无 prompt enhancement；
+输出端 2x 放大+轻微锐化 → 浏览器收到 1152×672 的 MJPEG q92（上行 MJPEG q0.92）。
 额外参数会**追加**在默认参数之后，因此只传一个 flag 即可覆盖：
 
 ```
-# 想更流畅：回到上一版 288x168 / 2 步档（约 27–29 fps，画质明显更软）
+# 想更流畅：回到 432x240 / 3 步（约 14 fps，输出 864x480）
+.../python.exe .../joyai-compat/run_joyai.py --width 432 --height 240
+# 折中：528x264 / 3 步（约 10.8 fps）
+.../python.exe .../joyai-compat/run_joyai.py --width 528 --height 264
+# 去掉放大/锐化只保留模型原始分辨率输出（省 ~10–20 ms/chunk 与带宽）
+JOYOMNI_POST_SCALE=1 JOYOMNI_POST_USM=0 .../python.exe .../joyai-compat/run_joyai.py
+# 想更流畅到 ~27 fps：288x168 / 2 步（画质明显更软）
 .../python.exe .../joyai-compat/run_joyai.py --width 288 --height 168 --num-inference-steps 2
-# 432x240 想再快一点：2 步 → 约 17 fps，但会漂移（换脸/长发），不建议
-.../python.exe .../joyai-compat/run_joyai.py --num-inference-steps 2
-# 432x240 / 4 步：最接近 4 步动态 gold（约 14 fps）
-.../python.exe .../joyai-compat/run_joyai.py --num-inference-steps 4
 # 回到旧的 384x216 突破档（32 fps，但 zero 静态文本下编辑指令失效、1 步发虚、近似 store 发噪）
 JOYOMNI_STATIC_TEXT_MODE=zero JOYOMNI_KVSTORE_APPROX=1 JOYOMNI_KVSTORE_APPROX_1STEP=1 \
   .../python.exe .../joyai-compat/run_joyai.py --width 384 --height 216 --num-inference-steps 1
@@ -211,6 +253,10 @@ JOYOMNI_STATIC_TEXT_MODE=zero JOYOMNI_KVSTORE_APPROX=1 JOYOMNI_KVSTORE_APPROX_1S
 | `JOYOMNI_FP8_IMG` / `JOYOMNI_FP8_TXT` | 1 / 1 | 图像流 / 文本流 FP8 线性层 |
 | `JOYOMNI_CUDA_GRAPH` | 1 | 整 chunk CUDA Graph 捕获重放 |
 | `JOYOMNI_CUDNN_BENCHMARK` | 1 | VAE conv3d 的 cuDNN autotune |
+| `JOYOMNI_VAE_PRECISION` | fp16 | VAE 精度（官方默认 bf16；fp16 同速、对 fp32 误差 68.4 vs 59.4 dB，编码 latent 误差小 10 倍） |
+| `JOYOMNI_UI_UPLINK_QUALITY` | 0.92 | 改写浏览器“上传清晰度-高/自动高”档的 JPEG 质量（原始硬编码 0.6） |
+| `JOYOMNI_POST_SCALE` | 2 | 输出端整数倍双三次放大（1=关；2 时 576×336→1152×672） |
+| `JOYOMNI_POST_USM` | 45 | 输出端 USM 锐化百分比（0=关；45 为轻微锐化，80+ 会出现光晕） |
 | `JOYOMNI_LOW_VRAM` | 1 | 低显存加载策略 |
 | `JOYOMNI_SKIP_LOAD_WARMUP` | 0 | 跳过加载期双方向 warmup（基准用） |
 
@@ -229,12 +275,16 @@ python bench_vae.py
 
 ## 已知限制与权衡
 
-- 默认档仍有损：432×240 + 3 步 + 精确 store + `first` 静态文本 + 静态 FP8。`first` 冻结的是 chunk 0 的真实 txt K/V，
-  省掉每步的文本流前向，长视频里 txt 不再随画面自适应，与 4 步动态 gold 的差距约 20 dB PSNR / mean_abs 9/255；
-  要到“gold 级”只能用 4 步动态文本（13.95 fps 左右或更慢，且每步都跑文本流）。
-- **吞吐换画质**：432×240 / 3 步每 chunk 约 0.54 s（≈15 fps），比 288×168 / 2 步的 ≈27–29 fps 慢一半；
-  30 fps 只是输出节奏，靠前端丢帧/排队平滑，实际画面节奏是 15 fps。要 ≥30 fps 只能用 288×168 以下 + 2 步（或更少步数/近似 store），
-  两者不可兼得（GPU 算力不随显存变大而增加）。
+- 默认档仍有损：576×336 + 3 步 + 精确 store + `first` 静态文本 + 静态 FP8 + VAE fp16，输出端 2x 放大+USM 45 后
+  以 MJPEG q92 发送（放大/锐化是显示端增强，不增加生成细节；真实细节来自 576×336 的生成结果）。
+- **吞吐换清晰度**：576×336 / 3 步每 chunk 约 1.0 s（≈8 fps），比 432×240 / 3 步（≈14 fps）再慢 40%；
+  30 fps 只是输出节奏，靠前端丢帧/排队平滑，实际画面节奏约 8 fps。要更流畅用 `--width 432 --height 240`
+  （14 fps）或 `--width 528 --height 264`（10.8 fps）；576×336 下 2 步会漂移，不能降步数。
+- **分辨率坑**：模型并不是任意 24 倍数都能稳定工作：456×264、480×240/264/288、504×288、528×288 会构图/身份漂移，
+  432×240、528×264、576×336、624×360 正常；换新分辨率前先用 `quality_eval.py` 看几帧。
+- 上行/下行默认都强制 MJPEG（质量 92 / 0.92）。如果想让浏览器改回 H.264（省带宽），去掉启动参数
+  `--downlink-codec mjpeg --uplink-codec mjpeg` 即可，但画质会下降（crf20 比 q92 低约 8 dB）。
+- 浏览器“下载清晰度”档位按钮仍是 20/40/60：初始值为服务端下发的 92，手动点低/中/高会把它降到 20/40/60。
 - **30 fps 节奏 ≠ 30 fps 吞吐**（上一版）：288×168 下 2 步精确每 chunk 要做 3 次 DiT 前向（2 去噪 + 1 store），
   本机总 GPU 功约 0.30 s → 上限约 27 fps；要 ≥30 fps 得少一次前向（近似 store 或 1 步），都会明显降质。
 - 624×360 / 2 步精确路径在本机仍只有约 7 fps（FP8 权重流式读取 + VAE 争抢）。
