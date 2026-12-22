@@ -36,7 +36,9 @@
   `--face-gate-settle-drift 0.07`、`--kv-reset-frames 1800`（放宽“保持不动”门槛 + 周期校准 600→1800 帧）、
   `JOYOMNI_STATIC_TEXT_MODE=first`、`JOYOMNI_KVSTORE_APPROX=0`、
   `JOYOMNI_VAE_PRECISION=fp16`、`JOYOMNI_VAE_GRAPH=1`、`JOYOMNI_VAE_FUSED_NORM=1`、`JOYOMNI_FUSED_KV=1`、
-  `JOYOMNI_UI_UPLINK_QUALITY=0.92`、`JOYOMNI_POST_SCALE=2`、`JOYOMNI_POST_USM=70`、`JOYOMNI_POST_USM2=35`；
+  `JOYOMNI_UI_UPLINK_QUALITY=0.92`、`JOYOMNI_POST_SCALE=2`、`JOYOMNI_POST_USM=70`、`JOYOMNI_POST_USM2=35`、
+  `JOYOMNI_POST_TILE_HI=3.2`、`JOYOMNI_POST_TILE_LO=0`、`JOYOMNI_POST_TILE_BLOCKS=12`（12×12 分块自适应增益，
+  `HI=0` 一键退回全局 USM）；
   启动日志会打印 `img=fp8 (40/40), txt=fp8 (40/40)`、`STATIC-TEXT cached txt KV ...`
   （chunk 0 结束后还有 `STATIC-TEXT captured real txt KV from chunk0: ...`）、
   `#####[GRAPH] captured whole-chunk graph ... (approx_kvstore=0, fused_kv=1)`。
