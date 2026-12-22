@@ -24,7 +24,7 @@
 - 官方服务跑在 **`http://127.0.0.1:8081/`**，默认即清晰度档：
   `576×336`、`--num-inference-steps 3`、`--fps 30`、`--output-quality 92`、`--downlink-codec mjpeg`、
   `--uplink-codec mjpeg`、`JOYOMNI_STATIC_TEXT_MODE=first`、`JOYOMNI_KVSTORE_APPROX=0`、
-  `JOYOMNI_VAE_PRECISION=fp16`、`JOYOMNI_UI_UPLINK_QUALITY=0.92`、`JOYOMNI_POST_SCALE=2`、`JOYOMNI_POST_USM=45`；
+  `JOYOMNI_VAE_PRECISION=fp16`、`JOYOMNI_VAE_GRAPH=1`、`JOYOMNI_UI_UPLINK_QUALITY=0.92`、`JOYOMNI_POST_SCALE=2`、`JOYOMNI_POST_USM=45`；
   启动日志会打印 `img=fp8 (40/40), txt=fp8 (40/40)`、`STATIC-TEXT cached txt KV ...`
   （chunk 0 结束后还有 `STATIC-TEXT captured real txt KV from chunk0: steps=3 ...`）、
   `#####[GRAPH] captured whole-chunk graph ... (approx_kvstore=0)`。
@@ -36,8 +36,8 @@
   - `quality_eval.py`：同 seed 多配置画质+速度评估，导出逐帧 JPEG 并计算 PSNR / 平均绝对差 / 清晰度；
     支持 `--ref-ip` / `--source-ip` / `--prompt` 还原真实 RV2V 编辑场景（参考图 + 平移缩放源视频）。
   - `fused_kernels.py` / `nvrtc_rt.py` / `test_fused_kernels.py`：NVRTC 内核与数值校验。
-  - `bench_vae.py`：VAE encode/decode/pseudo 的 eager vs CUDA Graph 微基准（数值一致，单次 −20~40%，
-    但当前瓶颈在 DiT 总 GPU 功，未接入生产）。
+  - `bench_vae.py`：VAE encode/decode/pseudo 的 eager vs CUDA Graph 微基准（数值一致，单次 −5~16%，
+    已通过 `JOYOMNI_VAE_GRAPH=1` 接入生产）；`test_vae_graph.py` 校验图重放与 eager 逐位一致（maxdiff=0）。
   - `bench_vae_prec.py`：同一真实 latent 下 VAE 在 fp32/fp16/bf16 的解码/编码误差与耗时对比。
   - `smoke_ws.py`：连服务端 websocket 的端到端 RV2V 冒烟（打印 `started` 编码器、帧尺寸与字节数）。
   - `bench_ws.py`：模拟浏览器的持续推帧 websocket 吞吐基准（`--seconds/--warmup/--fps`，打印稳态 chunk 周期、
@@ -49,6 +49,7 @@
   - `xvideo/serving/graph_runner.py`：静态文本缓冲 + 1-step 近似开关 + 图内 capture 逻辑。
   - `xvideo/serving/joyomni_streaming.py`：会话级静态文本缓存 + chunk 0 真实 txt K/V 捕获 +
     `JOYOMNI_PROMPT_MAX_TOKENS` + 近似开关；`JOYOMNI_VAE_PRECISION` 覆盖 VAE 精度（默认 bf16 不变）；
+    `JOYOMNI_VAE_GRAPH` 用按形状缓存的 CUDA Graph 重放 encode/decode/pseudo 三个 VAE 调用（默认关，数值逐位一致）；
     `_pack_decoded_pixels` 内 env-gated 输出后处理（`JOYOMNI_POST_SCALE` / `JOYOMNI_POST_USM`，默认关闭）。
   - `xvideo/serving/serve_joyomni_streaming.py`：`_load_index_html` 内 env-gated 上行 JPEG 质量档位改写
     （`JOYOMNI_UI_UPLINK_QUALITY`，默认关闭）。
@@ -254,6 +255,7 @@ JOYOMNI_STATIC_TEXT_MODE=zero JOYOMNI_KVSTORE_APPROX=1 JOYOMNI_KVSTORE_APPROX_1S
 | `JOYOMNI_CUDA_GRAPH` | 1 | 整 chunk CUDA Graph 捕获重放 |
 | `JOYOMNI_CUDNN_BENCHMARK` | 1 | VAE conv3d 的 cuDNN autotune |
 | `JOYOMNI_VAE_PRECISION` | fp16 | VAE 精度（官方默认 bf16；fp16 同速、对 fp32 误差 68.4 vs 59.4 dB，编码 latent 误差小 10 倍） |
+| `JOYOMNI_VAE_GRAPH` | 1 | 1=VAE encode/decode/pseudo 按形状缓存 CUDA Graph 重放（输出逐位一致；576×336 下省约 20–30 ms/chunk） |
 | `JOYOMNI_UI_UPLINK_QUALITY` | 0.92 | 改写浏览器“上传清晰度-高/自动高”档的 JPEG 质量（原始硬编码 0.6） |
 | `JOYOMNI_POST_SCALE` | 2 | 输出端整数倍双三次放大（1=关；2 时 576×336→1152×672） |
 | `JOYOMNI_POST_USM` | 45 | 输出端 USM 锐化百分比（0=关；45 为轻微锐化，80+ 会出现光晕） |
@@ -277,9 +279,11 @@ python bench_vae.py
 
 - 默认档仍有损：576×336 + 3 步 + 精确 store + `first` 静态文本 + 静态 FP8 + VAE fp16，输出端 2x 放大+USM 45 后
   以 MJPEG q92 发送（放大/锐化是显示端增强，不增加生成细节；真实细节来自 576×336 的生成结果）。
-- **吞吐换清晰度**：576×336 / 3 步每 chunk 约 1.0 s（≈8 fps），比 432×240 / 3 步（≈14 fps）再慢 40%；
-  30 fps 只是输出节奏，靠前端丢帧/排队平滑，实际画面节奏约 8 fps。要更流畅用 `--width 432 --height 240`
+- **吞吐换清晰度**：576×336 / 3 步每 chunk 约 0.85–1.0 s（≈9 fps），比 432×240 / 3 步（≈14 fps）再慢 40%；
+  30 fps 只是输出节奏，靠前端丢帧/排队平滑，实际画面节奏约 9 fps。要更流畅用 `--width 432 --height 240`
   （14 fps）或 `--width 528 --height 264`（10.8 fps）；576×336 下 2 步会漂移，不能降步数。
+- **加显存 ≠ 加帧率**：64 GB 专用显存下服务峰值只用到约 42/65.5 GB，瓶颈是 GPU 算力（DiT 4 次前向 + VAE）；
+  3 步近似 KV store（省一次前向）在 576×336 上实测发散（vs 精确 store 仅 8.95 dB / mean_abs 54），不可用。
 - **分辨率坑**：模型并不是任意 24 倍数都能稳定工作：456×264、480×240/264/288、504×288、528×288 会构图/身份漂移，
   432×240、528×264、576×336、624×360 正常；换新分辨率前先用 `quality_eval.py` 看几帧。
 - 上行/下行默认都强制 MJPEG（质量 92 / 0.92）。如果想让浏览器改回 H.264（省带宽），去掉启动参数

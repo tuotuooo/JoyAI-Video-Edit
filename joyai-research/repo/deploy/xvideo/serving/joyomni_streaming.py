@@ -56,6 +56,63 @@ def _vae_compile_module():
     from xvideo.models.vae import vae_compile as module
     return module
 
+
+def vae_graph_enabled() -> bool:
+    return os.environ.get("JOYOMNI_VAE_GRAPH", "0").strip().lower() in {"1", "true", "yes", "on"}
+
+
+# Captured per-(module, shape, dtype) CUDA graphs for the fixed-shape causal VAE
+# calls (encode window / decode window / pseudo encode). Graphs are process-wide
+# and reused across sessions; replay is stream-ordered on the caller's stream.
+_VAE_GRAPH_CACHE: dict[tuple[Any, ...], Any] = {}
+_VAE_GRAPH_LOCK = threading.Lock()
+
+
+def _run_vae_graph(key: Any, fn, x: torch.Tensor) -> torch.Tensor:
+    if not torch.cuda.is_available() or not x.is_cuda:
+        return fn(x)
+    import torch as _torch
+    cache_key = (key, tuple(x.shape), x.dtype, str(x.device))
+    entry = _VAE_GRAPH_CACHE.get(cache_key)
+    if entry is None:
+        with _VAE_GRAPH_LOCK:
+            entry = _VAE_GRAPH_CACHE.get(cache_key)
+            if entry is None:
+                try:
+                    dev = x.device
+                    _torch.cuda.synchronize(dev)
+                    stream = _torch.cuda.Stream(device=dev)
+                    stream.wait_stream(_torch.cuda.current_stream(dev))
+                    with _torch.cuda.stream(stream):
+                        for _ in range(3):
+                            fn(x)
+                    _torch.cuda.current_stream(dev).wait_stream(stream)
+                    _torch.cuda.synchronize(dev)
+                    static_in = x.clone()
+                    graph = _torch.cuda.CUDAGraph()
+                    with _torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
+                        static_out = fn(static_in)
+                    _torch.cuda.synchronize(dev)
+                    entry = (graph, static_in, static_out)
+                    print(
+                        f"#####[VAE-GRAPH] captured {key} shape={tuple(x.shape)} dtype={x.dtype}",
+                        flush=True,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    print(
+                        f"#####[VAE-GRAPH] capture failed for {key} shape={tuple(x.shape)}: {exc!r}; "
+                        "falling back to eager",
+                        flush=True,
+                    )
+                    entry = False
+                _VAE_GRAPH_CACHE[cache_key] = entry
+    if entry is False:
+        return fn(x)
+    graph, static_in, static_out = entry
+    static_in.copy_(x)
+    graph.replay()
+    return static_out.clone()
+
 @dataclass(frozen=True)
 class _ProfileTimer:
     wall_start: float
@@ -538,6 +595,7 @@ class JoyOmniV2VStreamingSession:
         self.streaming_cond_embeds: torch.Tensor | None = None
         self.last_chunk_profile: dict[str, Any] | None = None
         self._static_text_steps = None
+        self._vae_graph_enabled = vae_graph_enabled() and torch.cuda.is_available()
 
         self._encode_queue: queue.Queue[_ChunkJob | None] | None = None
         self._dit_queue: queue.Queue[_EncodedChunk | None] | None = None
@@ -720,8 +778,64 @@ class JoyOmniV2VStreamingSession:
             )
 
         self._maybe_prepare_graph_runner()
+        if self._vae_graph_enabled:
+            self._precapture_vae_graphs()
 
         self.initialized = True
+
+    def _vae_graph_fns(self):
+        enc_dev = _module_device(self.pipeline.vae)
+        dec_dev = _module_device(self.decode_vae)
+        ps_dev = _module_device(self.pseudo_encode_vae)
+        dec_vae = self.decode_vae
+        ps_vae = self.pseudo_encode_vae
+
+        def enc_fn(x):
+            with _autocast_ctx(torch.device(enc_dev).type, self.vae_dtype, self.vae_autocast_enabled):
+                return self.pipeline.vae._encode(x)
+
+        def dec_fn(x):
+            with _autocast_ctx(torch.device(dec_dev).type, self.vae_dtype, self.vae_autocast_enabled):
+                return dec_vae.decode(x, return_dict=False)[0]
+
+        def ps_fn(x):
+            with _autocast_ctx(torch.device(ps_dev).type, self.vae_dtype, self.vae_autocast_enabled):
+                return ps_vae._encode(x)
+
+        return enc_dev, dec_dev, ps_dev, enc_fn, dec_fn, ps_fn
+
+    @torch.no_grad()
+    def _precapture_vae_graphs(self) -> None:
+        """Capture the fixed-shape VAE graphs on the init thread, before any
+        worker threads are running CUDA work (capturing concurrently with other
+        streams invalidates the stream capture)."""
+        try:
+            _vc = _vae_compile_module()
+            _vc.maybe_setup_encode(self.pipeline.vae)
+            _vc.maybe_setup_decode(self.decode_vae)
+            _vc.maybe_setup_encode(self.pseudo_encode_vae)
+        except Exception as exc:  # noqa: BLE001
+            print(f"#####[VAE-GRAPH] setup failed: {exc!r}", flush=True)
+            return
+        H, W = int(self.settings.height), int(self.settings.width)
+        enc_dev, dec_dev, ps_dev, enc_fn, dec_fn, ps_fn = self._vae_graph_fns()
+        specs = [
+            (("enc", id(self.pipeline.vae), str(enc_dev)),
+             (1, 3, 1 + int(self.ffactor_t), H, W), enc_dev, self.target_dtype),
+            (("dec", id(self.decode_vae), str(dec_dev)),
+             (1, int(self.latent_channels), 1 + int(self.chunk_size), int(self.latent_h), int(self.latent_w)),
+             dec_dev, torch.float32),
+            (("pseudo", id(self.pseudo_encode_vae), str(ps_dev)),
+             (1, 3, 1, H, W), ps_dev, self.vae_dtype),
+        ]
+        fns = (enc_fn, dec_fn, ps_fn)
+        for (key, shape, dev, dtype), fn in zip(specs, fns):
+            try:
+                x = torch.zeros(shape, device=dev, dtype=dtype).to(memory_format=torch.channels_last_3d)
+                x = _vc.prep_input(x)
+                _run_vae_graph(key, fn, x)
+            except Exception as exc:  # noqa: BLE001
+                print(f"#####[VAE-GRAPH] pre-capture failed for {key}: {exc!r}", flush=True)
 
     @torch.no_grad()
     def _encode_streaming_prompt(self, anchor_frame: Image.Image) -> None:
@@ -1803,15 +1917,27 @@ class JoyOmniV2VStreamingSession:
         started = self._timer_start(encode_device)
 
         _enc_dev_type = torch.device(encode_device).type
-        _enc_ctx = _autocast_ctx(_enc_dev_type, self.vae_dtype, self.vae_autocast_enabled)
-        with _enc_ctx:
-            # Encode the startup frame or the complete overlapping window once.
-            # The sequence wrapper also encodes its first frame separately,
-            # but streaming only retains the final latent below.
-            ref_latent = self.pipeline._encode_vae_single(
-                source_window,
-                enable_denormalization=self.enable_denormalization,
-            )
+        if self._vae_graph_enabled and chunk_idx > 0:
+            from xvideo.models.vae.vae import DiagonalGaussianDistribution
+
+            def _enc_fn(x, _dt=_enc_dev_type):
+                with _autocast_ctx(_dt, self.vae_dtype, self.vae_autocast_enabled):
+                    return self.pipeline.vae._encode(x)
+
+            _h = _run_vae_graph(("enc", id(self.pipeline.vae), str(encode_device)), _enc_fn, source_window)
+            ref_latent = DiagonalGaussianDistribution(_h).sample()
+            if self.enable_denormalization:
+                ref_latent = self.pipeline.normalize_latents(ref_latent)
+        else:
+            _enc_ctx = _autocast_ctx(_enc_dev_type, self.vae_dtype, self.vae_autocast_enabled)
+            with _enc_ctx:
+                # Encode the startup frame or the complete overlapping window once.
+                # The sequence wrapper also encodes its first frame separately,
+                # but streaming only retains the final latent below.
+                ref_latent = self.pipeline._encode_vae_single(
+                    source_window,
+                    enable_denormalization=self.enable_denormalization,
+                )
         if profile is not None:
             self._timer_record(profile, "vae_encode_s", started)
         ref_latent = ref_latent[:, :, -self.chunk_size:].to(device=self.device, dtype=self.target_dtype)
@@ -1877,11 +2003,23 @@ class JoyOmniV2VStreamingSession:
         decode_input = _vc.prep_input(decode_input)
 
         vae_ctx = _autocast_ctx(vae_device_type, self.vae_dtype, self.vae_autocast_enabled)
-        with vae_ctx:
+        if self._vae_graph_enabled and chunk_idx > 0:
+            def _dec_fn(x, _dt=vae_device_type):
+                with _autocast_ctx(_dt, self.vae_dtype, self.vae_autocast_enabled):
+                    return decode_vae.decode(x, return_dict=False)[0]
+
             started = self._timer_start(vae_device)
-            chunk_decoded = decode_vae.decode(decode_input, return_dict=False)[0]
+            chunk_decoded = _run_vae_graph(
+                ("dec", id(decode_vae), str(vae_device)), _dec_fn, decode_input
+            )
             if profile is not None:
                 self._timer_record(profile, "vae_decode_s", started)
+        else:
+            with vae_ctx:
+                started = self._timer_start(vae_device)
+                chunk_decoded = decode_vae.decode(decode_input, return_dict=False)[0]
+                if profile is not None:
+                    self._timer_record(profile, "vae_decode_s", started)
 
         if chunk_idx > 0:
             window_pixels = self.chunk_size * self.ffactor_t
@@ -1906,12 +2044,23 @@ class JoyOmniV2VStreamingSession:
         prev_pixels = _vc.prep_input(prev_pixels)
         vae_ctx = _autocast_ctx(pseudo_device_type, self.vae_dtype, self.vae_autocast_enabled)
         started = self._timer_start(pseudo_device)
-        with vae_ctx:
-            pseudo_enc = pseudo_vae.encode(prev_pixels)
-            if hasattr(pseudo_enc, "latent_dist"):
-                pseudo_latent = pseudo_enc.latent_dist.sample()
-            else:
-                pseudo_latent = pseudo_enc
+        if self._vae_graph_enabled:
+            from xvideo.models.vae.vae import DiagonalGaussianDistribution
+
+            def _ps_fn(x, _dt=pseudo_device_type):
+                with _autocast_ctx(_dt, self.vae_dtype, self.vae_autocast_enabled):
+                    return pseudo_vae._encode(x)
+
+            _h = _run_vae_graph(("pseudo", id(pseudo_vae), str(pseudo_device)), _ps_fn, prev_pixels)
+            pseudo_enc = None
+            pseudo_latent = DiagonalGaussianDistribution(_h).sample()
+        else:
+            with vae_ctx:
+                pseudo_enc = pseudo_vae.encode(prev_pixels)
+                if hasattr(pseudo_enc, "latent_dist"):
+                    pseudo_latent = pseudo_enc.latent_dist.sample()
+                else:
+                    pseudo_latent = pseudo_enc
         if profile is not None:
             self._timer_record(profile, "pseudo_encode_s", started)
         self._set_debug_state("postprocess", "store_pseudo_latent", chunk_idx)

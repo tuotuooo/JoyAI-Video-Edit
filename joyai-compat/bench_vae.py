@@ -52,7 +52,12 @@ def _capture(fn, *inputs):
 
 
 def main() -> None:
-    w, h = 288, 168
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--width", type=int, default=288)
+    ap.add_argument("--height", type=int, default=168)
+    args = ap.parse_args()
+    w, h = args.width, args.height
     t0 = time.time()
     runtime = JoyOmniRuntime.load(
         str(run_joyai.DIT_CKPT), vae_ckpt=str(run_joyai.VAE_CKPT),

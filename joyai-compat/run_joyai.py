@@ -7,8 +7,9 @@ Defaults select the tuned quality-first profile: native ATen operator layer
 (replacing the compiled joyomni_ops + pure-Python shim), hand-written NVRTC
 fused CUDA kernels, FP8 image/text linear layers via cuBLASLt
 (torch._scaled_mm), whole-chunk CUDA Graph replay, cuDNN autotune for the VAE
-conv3d stack, 3-step inference with exact clean-KV store, static text-stream
-KV caching seeded from the real chunk-0 text pass, and no prompt enhancement.
+conv3d stack, per-shape CUDA graphs for the causal VAE calls, 3-step inference
+with exact clean-KV store, static text-stream KV caching seeded from the real
+chunk-0 text pass, and no prompt enhancement.
 The operator layer is injected via PYTHONPATH before imports.
 """
 
@@ -72,6 +73,10 @@ ENV = {
     # drops 59.4 -> 68.4 dB and encode latent diff 10x smaller; training config
     # also uses fp16 for the VAE.
     "JOYOMNI_VAE_PRECISION": "fp16",
+    # replay the fixed-shape causal VAE calls (encode window / decode window /
+    # pseudo encode) through per-shape CUDA graphs: identical outputs, fewer
+    # kernel launches (~20-30ms/chunk at 576x336).
+    "JOYOMNI_VAE_GRAPH": "1",
     # browser uplink JPEG quality tier ("高"/auto-high was 0.6)
     "JOYOMNI_UI_UPLINK_QUALITY": "0.92",
     # crisp enlargement before JPEG: 2x bicubic + mild unsharp mask (45%)
