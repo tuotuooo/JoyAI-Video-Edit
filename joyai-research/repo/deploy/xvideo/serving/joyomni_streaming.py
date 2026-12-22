@@ -19,7 +19,12 @@ from xvideo.models.models import load_dit, load_pipeline, build_vae
 from xvideo.models.pipeline import (
     PRECISION_TO_TYPE,
 )
-from xvideo.serving.graph_runner import GRAPH_WINDOW_CHUNKS, StreamingGraphRunner, graph_env_enabled
+from xvideo.serving.graph_runner import (
+    GRAPH_WINDOW_CHUNKS,
+    StreamingGraphRunner,
+    graph_env_enabled,
+    kvstore_approx_enabled,
+)
 from xvideo.utils import _dynamic_resize_from_bucket, seed_everything
 
 DEFAULT_REFERENCE_IMG_IV2V_BASESIZE = 768
@@ -857,6 +862,7 @@ class JoyOmniV2VStreamingSession:
             self._ref_kv_tokens(),
             int(self.settings.max_temporal_ids or 0),
             int(self.settings.num_inference_steps),
+            int(kvstore_approx_enabled()),
         )
 
     def _maybe_prepare_graph_runner(self) -> None:
@@ -1058,8 +1064,24 @@ class JoyOmniV2VStreamingSession:
 
         self.pipeline.scheduler.set_timesteps(self.settings.num_inference_steps, device=self.device)
         timesteps_for_chunk = self.pipeline.scheduler.timesteps
+        # Approximate clean-KV store: let the last denoise pass write its own
+        # pre-rope img K/V into the active chunk's cache slot and skip the
+        # extra store forward (same trade-off as the CUDA-graph path).
+        approx_store = (
+            kvstore_approx_enabled()
+            and self.settings.store_clean_self_only
+            and len(timesteps_for_chunk) >= 2  # 1-step input is pure noise
+        )
+        last_step_idx = len(timesteps_for_chunk) - 1
+        chunk_tokens = self.latent_h * self.latent_w * self.chunk_size
 
-        for timestep in timesteps_for_chunk:
+        def _approx_kv_writer(layer_idx, key, value):
+            # Drop any reference-image tokens appended after this chunk's tokens.
+            self.pipeline.transformer._write_layer_kv_cache(
+                layer_idx, key[:, :chunk_tokens], value[:, :chunk_tokens]
+            )
+
+        for step_idx, timestep in enumerate(timesteps_for_chunk):
             autocast_context = _autocast_ctx(
                 self.device_type, self.target_dtype, self.autocast_enabled
             )
@@ -1074,25 +1096,32 @@ class JoyOmniV2VStreamingSession:
                 t_expand = timestep.repeat(latent_model_input.shape[0])
                 with self.pipeline.transformer.cache_context("cond"):
                     started = self._timer_start(self.device)
-                    noise_pred = self.pipeline.transformer(
-                        hidden_states=latent_model_input,
-                        timestep=t_expand,
-                        encoder_hidden_states=self.streaming_cond_embeds,
-                        ref_video_latent=ref_chunk_latent,
-                        current_temporal_ids=current_chunk_temporal_ids.unsqueeze(0).expand(
-                            latent_model_input.shape[0], -1
-                        ),
-                        cached_temporal_ids=(
-                            cached_temporal_ids.unsqueeze(0).expand(latent_model_input.shape[0], -1)
-                            if cached_temporal_ids is not None
-                            else None
-                        ),
-                        kv_cache_mode="reuse",
-                        kv_cache_scope="cond",
-                        kv_cache_chunk_id=active_chunk_id,
-                        kv_cache_selected_chunk_ids=cache_memory_ids,
-                        kv_cache_pre_rope=True,
-                    )[0]
+                    writer_active = approx_store and step_idx == last_step_idx
+                    if writer_active:
+                        self.pipeline.transformer._graph_kv_writer = _approx_kv_writer
+                    try:
+                        noise_pred = self.pipeline.transformer(
+                            hidden_states=latent_model_input,
+                            timestep=t_expand,
+                            encoder_hidden_states=self.streaming_cond_embeds,
+                            ref_video_latent=ref_chunk_latent,
+                            current_temporal_ids=current_chunk_temporal_ids.unsqueeze(0).expand(
+                                latent_model_input.shape[0], -1
+                            ),
+                            cached_temporal_ids=(
+                                cached_temporal_ids.unsqueeze(0).expand(latent_model_input.shape[0], -1)
+                                if cached_temporal_ids is not None
+                                else None
+                            ),
+                            kv_cache_mode="reuse",
+                            kv_cache_scope="cond",
+                            kv_cache_chunk_id=active_chunk_id,
+                            kv_cache_selected_chunk_ids=cache_memory_ids,
+                            kv_cache_pre_rope=True,
+                        )[0]
+                    finally:
+                        if writer_active:
+                            self.pipeline.transformer._graph_kv_writer = None
                     self._timer_record(profile, "dit_forward_cond_s", started)
 
                 sample_for_step = current_chunk_latents.clone()
@@ -1104,9 +1133,14 @@ class JoyOmniV2VStreamingSession:
                 )[0]
 
         keep_before_store = {self.pipeline._kv_cache_memory_id("clean", cid) for cid in history_chunk_ids}
+        if approx_store:
+            # active chunk's KV was already written by the last denoise pass
+            keep_before_store.add(self.pipeline._kv_cache_memory_id("clean", active_chunk_id))
         if self.ref_image_kv_prefilled:
             keep_before_store.add(self.pipeline._kv_cache_memory_id("ref_image"))
         self.pipeline.transformer.evict_kv_cache_chunks(keep_before_store)
+        if approx_store:
+            return current_chunk_latents
 
         started = self._timer_start(self.device)
         store_self_only = self.settings.store_clean_self_only

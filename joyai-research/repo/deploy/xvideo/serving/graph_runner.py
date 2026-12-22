@@ -9,6 +9,11 @@ import torch
 from xvideo.models.dit.rope import apply_rotary_emb
 
 GRAPH_ENV = "JOYOMNI_CUDA_GRAPH"
+# Approximate "clean" KV store using the K/V already computed by the last
+# denoise step instead of running a separate img-only forward on the final
+# latent.  Saves one img-only DiT pass per chunk (~10-15% of DiT time) at the
+# cost of storing slightly noisy K/V.  Off by default; A/B before enabling.
+KVSTORE_APPROX_ENV = "JOYOMNI_KVSTORE_APPROX"
 
 # The captured graph's KV pool is laid out as exactly [sink, prev1(, ref)]:
 # an eager window [0, k-1, k] of this length is the only shape it can serve.
@@ -17,6 +22,10 @@ GRAPH_WINDOW_CHUNKS = 3
 
 def graph_env_enabled() -> bool:
     return os.environ.get(GRAPH_ENV, "1").lower() in {"1", "true", "yes", "on"}
+
+
+def kvstore_approx_enabled() -> bool:
+    return os.environ.get(KVSTORE_APPROX_ENV, "0").strip().lower() in {"1", "true", "yes", "on"}
 
 
 class StreamingGraphRunner:
@@ -84,6 +93,7 @@ class StreamingGraphRunner:
         self.out_latents: Optional[torch.Tensor] = None
         self.pool_dirty = True
         self.ready = False
+        self.kvstore_approx = kvstore_approx_enabled()
         self.bound_token: Optional[int] = None
         self.last_graph_chunk = -(10 ** 9)
 
@@ -91,8 +101,10 @@ class StreamingGraphRunner:
         return self.pool_k[layer_idx], self.pool_v[layer_idx]
 
     def _stage_writer(self, layer_idx, key, value):
-        self.stage_k[layer_idx].copy_(key)
-        self.stage_v[layer_idx].copy_(value)
+        # Denoise forwards may append reference-image tokens after the chunk's
+        # own tokens (seq = chunk_tokens + ref); only the chunk slice is cached.
+        self.stage_k[layer_idx].copy_(key[:, :self.chunk_tokens])
+        self.stage_v[layer_idx].copy_(value[:, :self.chunk_tokens])
 
     def capture(self, *, timesteps: torch.Tensor, sigmas: torch.Tensor) -> None:
         tf = self.transformer
@@ -143,23 +155,35 @@ class StreamingGraphRunner:
 
         ts_vals = [float(t) for t in timesteps]
         dt_vals = [float(sigmas[i + 1] - sigmas[i]) for i in range(len(ts_vals))]
+        # With a single denoise step the last pass runs on pure noise, so its
+        # K/V is a poor stand-in for clean-latent K/V: only approximate when
+        # there are >= 2 steps (last input is then already mostly denoised).
+        use_approx = bool(self.kvstore_approx and len(ts_vals) >= 2)
 
         def run_full():
             lat32 = self.in_noise.to(torch.float32)
             tf._graph_kv_assembler = self._pool_assembler
             tf._graph_kv_writer = None
-            for t_val, dt in zip(ts_vals, dt_vals):
+            n_ts = len(ts_vals)
+            for i, (t_val, dt) in enumerate(zip(ts_vals, dt_vals)):
                 self.in_latent.copy_(lat32.to(self.dtype))
                 self.in_timestep.fill_(t_val)
+                # Approx mode: the last denoise pass already computes pre-rope
+                # img K/V for this chunk, so capture it into the stage buffers
+                # instead of paying for a separate run_store() pass.
+                if use_approx and i == n_ts - 1:
+                    tf._graph_kv_writer = self._stage_writer
                 pred = run_denoise()
-                lat32 = lat32 + pred.to(torch.float32) * dt
-            self.in_store_latent.copy_(lat32.to(self.dtype))
-            tf._graph_kv_assembler = None
-            tf._graph_kv_writer = self._stage_writer
-            try:
-                run_store()
-            finally:
                 tf._graph_kv_writer = None
+                lat32 = lat32 + pred.to(torch.float32) * dt
+            if not use_approx:
+                self.in_store_latent.copy_(lat32.to(self.dtype))
+                tf._graph_kv_assembler = None
+                tf._graph_kv_writer = self._stage_writer
+                try:
+                    run_store()
+                finally:
+                    tf._graph_kv_writer = None
             run_commit()
             return lat32
 
@@ -180,7 +204,8 @@ class StreamingGraphRunner:
             self.pool_k, self.pool_v, self.stage_k, self.stage_v, self.pub_k, self.pub_v)) / 2 ** 30
         print(f"#####[GRAPH] captured whole-chunk graph in {time.time() - t0:.1f}s "
               f"(static bufs {static_gib:.2f} GiB, txt_len={self.txt_len}, "
-              f"ref_tokens={self.ref_tokens}, mti={self.max_temporal_ids})", flush=True)
+              f"ref_tokens={self.ref_tokens}, mti={self.max_temporal_ids}, "
+              f"approx_kvstore={int(use_approx)})", flush=True)
 
     def bind_session(self, token: int, prompt_embeds: torch.Tensor) -> None:
         self.in_prompt.copy_(prompt_embeds.to(dtype=self.dtype))

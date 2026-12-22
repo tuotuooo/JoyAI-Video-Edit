@@ -27,6 +27,7 @@
   并兼容 Python 3.14 的 argparse 严格百分号检查、Windows 无 uvloop、`torch.compile` 不可用的问题。
 - `bench.py`：端到端流式基准。生产者线程持续 `push_frame`，消费者 `wait_async_result` 按送达时间戳统计
   **真实送达帧率**，并打印每个 stage 的 profile。
+- `quality_ab.py`：KV store 近似模式的 A/B 画质/速度测试（同 seed 跑 baseline/approx，逐帧 PSNR + 导出 JPEG）。
 - 运行时：ARM64 ComfyUI portable，PyTorch 2.16.0.dev+cu134，GPU 为 RTX Spark N1X（Blackwell sm_121，
   48 SM，102 GiB 统一内存），无 triton / flash_attn / sageattention。
 - **JoyAI 官方服务运行在 `http://127.0.0.1:8081/`**，完整管线 warmup 通过。
@@ -65,9 +66,16 @@
 - `--num-inference-steps 1` + 480×288：端到端实测 **16.4 fps**（见上表）；代价是画质与长时一致性未评估。
 - `JOYOMNI_FP8_STATIC=1`（去掉每层动态量化归约，改用单次饱和 cast）：微基准可省 ~50 ms/chunk，
   但默认关闭（保守保留动态缩放，避免离群激活饱和；需要时可开）。`use_fast_accum=True` 实测无收益。
-- 下一个结构性机会（未做）：`run_store()` 每 chunk 还要跑一遍 img-only DiT forward 来写 KV，
-  在整 chunk 图中占 3 次 DiT forward 的 1/3；若允许用最后一步去噪的 K/V 近似（或蒸馏/跳过），
-  可将 DiT 时间再降约 20–25%，但会改变缓存语义，需要先做画质 A/B 再决定是否启用。
+- 下一个结构性机会（已实测，`JOYOMNI_KVSTORE_APPROX=1`，默认关闭）：
+  每个 chunk 原本还要多跑一遍 img-only DiT forward（`run_store`，对最终 latent 以 t=0 重算 clean K/V）。
+  `JOYOMNI_KVSTORE_APPROX=1` 改为直接取最后一步去噪 forward 已经算好的 pre-rope img K/V 写入缓存、跳过 `run_store`
+  （CUDA Graph 与 eager 路径都支持；`num_inference_steps=1` 时自动禁用，因为唯一一步的输入是纯噪声）。
+  实测（624×360、2 步、同 seed、10 chunk）：
+  - 速度：图内 dit_denoise 中位 0.707 s → 0.600 s（约 −15%）；持续压测 chunk 间隔 1.04 s（约 **7.7 fps**，基线约 1.12 s / 7.1 fps，+8%）。
+    （同一轮 bench 打印的 `TRUE delivered fps 9.28` 受成对送达时间戳伪影影响，按稳定间隔中位数记 7.7 fps。）
+  - 质量（`quality_ab.py` 对比逐帧 PSNR，approx vs 精确 store）：chunk 1 38.3 dB → chunk 3 32.0 → chunk 5 33.5 → chunk 9 24.9 dB，
+    全段平均 32.8 dB；肉眼对比 chunk 9 帧几乎一致但存在轻微几何/色调漂移并随 chunk 累积。
+    因此保持**默认关闭**：追求极限帧率时可开，画质敏感场景用默认精确 store。
 - `torch._scaled_mm` 在本机拒绝 blockwise（MXFP8/NVFP4）缩放；SDPA 不支持 FP8；官方已把 DiT stream 设为最高优先级。
 - 基准方法注意：生产者需按真实采集节奏（`--push-fps 24`）推帧；无节流推帧会因 GIL 争用把结果送达时间戳打乱，虚高帧率。
 
@@ -116,6 +124,7 @@ JOYOMNI_CUDNN_BENCHMARK=1 C:/cuiarm/ComfyUI_windows_portable/python_embeded/pyth
 | `JOYOMNI_FP8_STATIC` | 0 | 1=跳过逐层动态量化/反量化缩放（实测无收益，默认关） |
 | `JOYOMNI_FP8_IMG` / `JOYOMNI_FP8_TXT` | 1 / 1 | 图像流 / 文本流 FP8 线性层 |
 | `JOYOMNI_CUDA_GRAPH` | 1 | 整 chunk CUDA Graph 捕获重放 |
+| `JOYOMNI_KVSTORE_APPROX` | 0 | 1=用最后一步去噪的 K/V 近似 clean KV store（+8% 帧率，长时漂移，见上） |
 | `JOYOMNI_CUDNN_BENCHMARK` | 1 | VAE conv3d 的 cuDNN autotune |
 | `JOYOMNI_LOW_VRAM` | 1 | 低显存加载策略 |
 | `JOYOMNI_SKIP_LOAD_WARMUP` | 0 | 跳过加载期双方向 warmup（基准用） |
