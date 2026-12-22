@@ -14,10 +14,12 @@
    （`zero` 模式只用 prompt embedding 做零阶缓存，编辑指令会失效，已弃用）。
 6. **精确 KV store**（`JOYOMNI_KVSTORE_APPROX=0`）：2 步去噪后再跑一次 img-only store 前向写入 clean K/V。
    近似 store（复用最后一步去噪的 K/V）在 2 步下最后一步输入噪声仍很大（sigma≈0.84），画质明显变差，默认关闭。
-7. **帧率档工作点（最新默认，≥25 fps）**：336×192 + 2 步 + 精确 store + first 静态文本（live 实测 28.4 fps，
-   输出端 2x 放大 → 672×384），外加“清晰度增强包”：下行/上行强制 MJPEG（避开浏览器默认的 H.264 crf20，比 JPEG q92 低约 8 dB）、
+7. **帧率+画质工作点（最新默认，≥25 fps）**：360×192 + 2 步 + 精确 store + first 静态文本（live 实测 26.4 fps，
+   输出端 2x 放大 → 720×384），外加“清晰度增强包”：下行/上行强制 MJPEG（避开浏览器默认的 H.264 crf20，比 JPEG q92 低约 8 dB）、
    JPEG 输出质量 60→92、浏览器上行 JPEG 质量 0.6→0.92、VAE 由 bf16 改 fp16（同速、解码误差对 fp32 从 59.4→68.4 dB）、
-   输出端 2x 双三次放大 + 轻微 USM 锐化（45%）。更清晰/更快的档位见“使用”。
+   输出端 fp16 快速链：2x 双三次放大 + 两级 USM（3x3 细粒度 70% + 5x5 中半径 35%）。
+   在 336×192 原始帧上离线对比，锐度 lap_var 3.4（旧单级 45%）→ 5.9–6.6（两级），且 fp16 链比旧 u8/fp32 往返更省时，
+   因而分辨率还能从 336×192 提到 360×192 而帧率仍 ≥25。更清晰/更快的档位见“使用”。
 8. **VAE 融合 RMSNorm(+swish) 内核**（`JOYOMNI_VAE_FUSED_NORM=1`）：上游 `F.normalize` 在 fp16 autocast 下被提升到
    fp32，导致每个 residual block 的 swish/add 都在 fp32 上多跑好几遍显存；NVRTC 内核 `vae_rmsnorm_swish_f16` 用 fp32 数学、
    fp16 I/O 一次算完 norm(+swish)。decode 172→104 ms、encode 93→51 ms、pseudo 21→13 ms，对 fp32 真值精度与原路径相同
@@ -29,12 +31,12 @@
 ## 当前状态（已验证）
 
 - 官方服务跑在 **`http://127.0.0.1:8081/`**，默认即 ≥25 fps 档：
-  `336×192`、`--num-inference-steps 2`、`--fps 30`、`--output-quality 92`、`--downlink-codec mjpeg`、
+  `360×192`、`--num-inference-steps 2`、`--fps 30`、`--output-quality 92`、`--downlink-codec mjpeg`、
   `--uplink-codec mjpeg`、`--face-gate-stable-frames 12`、`--face-gate-move-eps 0.03`、
   `--face-gate-settle-drift 0.07`、`--kv-reset-frames 1800`（放宽“保持不动”门槛 + 周期校准 600→1800 帧）、
   `JOYOMNI_STATIC_TEXT_MODE=first`、`JOYOMNI_KVSTORE_APPROX=0`、
   `JOYOMNI_VAE_PRECISION=fp16`、`JOYOMNI_VAE_GRAPH=1`、`JOYOMNI_VAE_FUSED_NORM=1`、`JOYOMNI_FUSED_KV=1`、
-  `JOYOMNI_UI_UPLINK_QUALITY=0.92`、`JOYOMNI_POST_SCALE=2`、`JOYOMNI_POST_USM=45`；
+  `JOYOMNI_UI_UPLINK_QUALITY=0.92`、`JOYOMNI_POST_SCALE=2`、`JOYOMNI_POST_USM=70`、`JOYOMNI_POST_USM2=35`；
   启动日志会打印 `img=fp8 (40/40), txt=fp8 (40/40)`、`STATIC-TEXT cached txt KV ...`
   （chunk 0 结束后还有 `STATIC-TEXT captured real txt KV from chunk0: ...`）、
   `#####[GRAPH] captured whole-chunk graph ... (approx_kvstore=0, fused_kv=1)`。
@@ -66,7 +68,10 @@
   - `xvideo/serving/joyomni_streaming.py`：会话级静态文本缓存 + chunk 0 真实 txt K/V 捕获 +
     `JOYOMNI_PROMPT_MAX_TOKENS` + 近似开关；`JOYOMNI_VAE_PRECISION` 覆盖 VAE 精度（默认 bf16 不变）；
     `JOYOMNI_VAE_GRAPH` 用按形状缓存的 CUDA Graph 重放 encode/decode/pseudo 三个 VAE 调用（默认关，数值逐位一致）；
-    `_pack_decoded_pixels` 内 env-gated 输出后处理（`JOYOMNI_POST_SCALE` / `JOYOMNI_POST_USM`，默认关闭）。
+    `_pack_decoded_pixels` 内 env-gated fp16 输出后处理链（`JOYOMNI_POST_SCALE` / `JOYOMNI_POST_USM` /
+    `JOYOMNI_POST_USM2`：双三次放大 + 3x3 细粒度 USM + 5x5 中半径 USM，直接在解码张量上算，避免
+    u8/fp32 往返）；`JOYOMNI_STREAM_PRIORITY` 可把所有阶段 CUDA stream 设为同一优先级（默认关闭，排查
+    nvJPEG 同步引起的周期抖动用）。
     `_graph_key` 含 `fused_kv` 标志，图按该标志区分。
   - `xvideo/serving/serve_joyomni_streaming.py`：`_load_index_html` 内 env-gated 上行 JPEG 质量档位改写
     （`JOYOMNI_UI_UPLINK_QUALITY`，默认关闭）。
@@ -121,19 +126,26 @@
 `--face-gate-move-eps 0.03`、`--face-gate-settle-drift 0.07`、`--kv-reset-frames 1800`（约 60 s）；
 UI 文案改为“保持不动，正在稳定画面”。
 
-**为什么选 336×192 / 2 步**：低分辨率下 DiT 的 4 次前向受权重读取（FP8）与固定算子开销支配，降分辨率收益有限，
+**为什么分辨率只能到 360×192 / 2 步**：低分辨率下 DiT 的 4 次前向受权重读取（FP8）与固定算子开销支配，降分辨率收益有限，
 少一次前向（3 步→2 步）才明显。`sweep.py`（`SWEEP_PUSH_FPS=60`，带参考图，优化全开）与 `bench_ws.py`（完整 websocket 路径）实测：
 
 | 配置（精确 store / first 静态文本） | sweep fps | live bench_ws fps | live chunk 周期 | live 输出 |
 |---|---|---|---|---|
 | 336×192 / 3 步 | 22.9 | ~18–20（payload 误传 3 步时测到 18.04） | 0.44 s | 672×384 |
-| **336×192 / 2 步（新默认）** | 26.8 | **28.41** | **0.282 s** | **672×384** |
+| 336×192 / 2 步（第 18 轮默认） | 26.8 | 28.41（无 profile）/ 25.79（带 profile） | 0.282 s | 672×384 |
+| **360×192 / 2 步（第 19 轮默认）** | **26.56** | **26.44** | **0.303 s** | **720×384** |
+| 384×192 / 2 步 | 25.06 | —（预计 ~24） | — | 768×384 |
+| 336×216 / 2 步 | 25.32 | —（预计 ~24） | — | 672×432 |
+| 384×216 / 2 步 | 22.91 | 20.63–21.39（nvJPEG 同步周期抖动） | 0.37–0.39 s | 768×432 |
 | 288×168 / 3 步 | 25.4 | 22.63 | 0.353 s | 576×336 |
 | 288×168 / 2 步 | 32.7 | —（预计 ~30） | — | 576×336 |
 
-- 336×192 / 2 步是能稳定 ≥25 fps 的最高分辨率档（留 ~12% 余量）；288×168 / 3 步 sweep 过线但 live 只有 22.6，不可靠。
-- 画质代价：336×192 / 2 步相对同分辨率 gold（4 步动态文本）12.46 dB / mean_abs 43.24 / 清晰度 6.29（gold 6.98），
-  比 3 步略软（3 步 13.68 dB / 6.69）；要更清晰仍可用 `--width 576 --height 336 --num-inference-steps 3`（约 10 fps）。
+- 360×192 / 2 步是实测能稳住 ≥25 fps 的最高像素档（+7% 生成像素 vs 336×192）；更清晰的 384×216 / 2 步 live 只有约 21 fps，
+  且 nvJPEG 全局同步会周期性出现 0.7 s 的 chunk。统一到 336×192 比较确定性成片，384×216 的锐度比 336×192 高约 23%
+  （下采样后 lap_var 299.7 vs 242.6），说明提高生成分辨率确实增加真实细节，不只是放大。
+- 画质代价：2 步相对同分辨率 gold（4 步动态文本）仍略软（336×192：12.46 dB / 清晰度 6.29 vs 3 步 13.68 dB / 6.69）；
+  第 19 轮用两级 USM 把显示锐度补回来（lap_var 3.4→5.9–6.6），但放大/锐化不增加生成细节，真实细节仍来自 360×192 的生成结果。
+  要更清晰仍可用 `--width 576 --height 336 --num-inference-steps 3`（约 10 fps）。
 - 注意：`bench_ws.py` 的 `--steps` 现在默认 0（不发送 `num_inference_steps`，跟随服务端默认）；此前默认硬编码 3，
   会把 2 步服务端误测成 3 步（18 fps 的假结果）。
 
@@ -164,6 +176,7 @@ UI 文案改为“保持不动，正在稳定画面”。
   （对比图 `qe14/clarity_face.png` / `clarity_full.png`）；576×336 用 2 步会换帽/身份漂移（`qe14/r576_s2_first`），
   必须 3 步。
 - **输出端放大+锐化**：`JOYOMNI_POST_SCALE=2` 双三次 + `JOYOMNI_POST_USM=45` 轻微 USM，模拟浏览器显示
+  （历史第 15 轮设置；第 19 轮已升级为 fp16 链 + 两级 USM 70/35，见上文工作点）。
   （`qe10raw/disp_face.png`）：浏览器的 4x 双线性放大明显发糊，预放大 2x+轻锐化后 1:1 显示更清晰，眉/眼/唇/帽檐
   无可见光晕。USM 80%/150% 会出现边缘光晕与噪点，不采用。
 
@@ -296,9 +309,9 @@ gold = 同分辨率 4 步动态文本 + 精确 store，`qe8/gold{288,336,384,432
 C:/cuiarm/ComfyUI_windows_portable/python_embeded/python.exe C:/Users/asus/WorkBuddy/2026-12-21-15-32-09/joyai-compat/run_joyai.py
 ```
 
-默认：`http://127.0.0.1:8081/`，**336×192**（宽高须为 24 的倍数；456–528×288 等尺寸模型会跑偏），**2 步**，精确 KV store，
-`JOYOMNI_STATIC_TEXT_MODE=first`，输出节奏 30 fps（live 实测 **28.4 fps**，前端基本不丢帧），无 prompt enhancement；
-输出端 2x 放大+轻微锐化 → 浏览器收到 672×384 的 MJPEG q92（上行 MJPEG q0.92）。
+默认：`http://127.0.0.1:8081/`，**360×192**（宽高须为 24 的倍数；456–528×288 等尺寸模型会跑偏），**2 步**，精确 KV store，
+`JOYOMNI_STATIC_TEXT_MODE=first`，输出节奏 30 fps（live 实测 **26.4 fps**，前端基本不丢帧），无 prompt enhancement；
+输出端 2x 放大+两级 USM → 浏览器收到 720×384 的 MJPEG q92（上行 MJPEG q0.92）。
 额外参数会**追加**在默认参数之后，因此只传一个 flag 即可覆盖：
 
 ```
@@ -306,10 +319,12 @@ C:/cuiarm/ComfyUI_windows_portable/python_embeded/python.exe C:/Users/asus/WorkB
 .../python.exe .../joyai-compat/run_joyai.py --width 576 --height 336 --num-inference-steps 3
 # 折中清晰：432x240 / 3 步（约 14–15 fps，输出 864x480）
 .../python.exe .../joyai-compat/run_joyai.py --width 432 --height 240 --num-inference-steps 3
+# 更清晰但仍接近 25 fps：384x216 / 2 步（live 约 21 fps，输出 768x432）
+.../python.exe .../joyai-compat/run_joyai.py --width 384 --height 216
 # 最流畅：288x168 / 2 步（约 30–32 fps，画面明显更软，输出 576x336）
 .../python.exe .../joyai-compat/run_joyai.py --width 288 --height 168 --num-inference-steps 2
 # 去掉放大/锐化只保留模型原始分辨率输出（省 ~10–20 ms/chunk 与带宽）
-JOYOMNI_POST_SCALE=1 JOYOMNI_POST_USM=0 .../python.exe .../joyai-compat/run_joyai.py
+JOYOMNI_POST_SCALE=1 JOYOMNI_POST_USM=0 JOYOMNI_POST_USM2=0 .../python.exe .../joyai-compat/run_joyai.py
 # 调节“保持不动，正在稳定画面”的门槛：帧数越小越快进入编辑；0 关闭周期校准重置
 .../python.exe .../joyai-compat/run_joyai.py --face-gate-stable-frames 8 --kv-reset-frames 0
 # 回到旧的 384x216 突破档（32 fps，但 zero 静态文本下编辑指令失效、1 步发虚、近似 store 发噪）
@@ -338,8 +353,10 @@ JOYOMNI_STATIC_TEXT_MODE=zero JOYOMNI_KVSTORE_APPROX=1 JOYOMNI_KVSTORE_APPROX_1S
 | `JOYOMNI_VAE_FUSED_NORM` | 1 | 1=NVRTC 融合 VAE RMSNorm(+swish)（fp32 数学/fp16 IO）；decode 172→104 ms、encode 93→51 ms、pseudo 21→13 ms，精度与 fp16 参考路径相同 |
 | `JOYOMNI_FUSED_KV` | 1 | 1=DiT 每层单个持久 `[pool\|img\|txt]` KV 缓冲，去掉每层每步 2 次 `torch.cat`（~47 ms/chunk）；与基线逐位一致 |
 | `JOYOMNI_UI_UPLINK_QUALITY` | 0.92 | 改写浏览器“上传清晰度-高/自动高”档的 JPEG 质量（原始硬编码 0.6） |
-| `JOYOMNI_POST_SCALE` | 2 | 输出端整数倍双三次放大（1=关；2 时 336×192→672×384，576×336→1152×672） |
-| `JOYOMNI_POST_USM` | 45 | 输出端 USM 锐化百分比（0=关；45 为轻微锐化，80+ 会出现光晕） |
+| `JOYOMNI_POST_SCALE` | 2 | 输出端双三次放大倍数（1=关；2 时 360×192→720×384，576×336→1152×672） |
+| `JOYOMNI_POST_USM` | 70 | 输出链第一级 3x3 细粒度 USM 百分比（0=关；旧默认 45 偏软，80+ 单级会出现光晕） |
+| `JOYOMNI_POST_USM2` | 35 | 输出链第二级 5x5 中半径 USM 百分比（0=关；与第一级叠加后 lap_var 3.4→5.9–6.6） |
+| `JOYOMNI_STREAM_PRIORITY` | 空 | 给所有阶段 CUDA stream 指定同一优先级（默认只把 DiT 提到 -1）；实测对 384×216 的 nvJPEG 同步抖动无明显收益，仅作排查开关 |
 | `JOYOMNI_LOW_VRAM` | 1 | 低显存加载策略 |
 | `JOYOMNI_SKIP_LOAD_WARMUP` | 0 | 跳过加载期双方向 warmup（基准用） |
 
@@ -358,11 +375,12 @@ python bench_vae.py
 
 ## 已知限制与权衡
 
-- 默认档仍有损：336×192 + 2 步 + 精确 store + `first` 静态文本 + 静态 FP8 + VAE fp16，输出端 2x 放大+USM 45 后
-  以 MJPEG q92 发送（放大/锐化是显示端增强，不增加生成细节；真实细节来自 336×192 的生成结果）。
-- **吞吐换清晰度**：新默认 336×192 / 2 步 live websocket 实测 28.4 fps（0.282 s/chunk，672×384）；
-  更清晰档 432×240 / 3 步 ≈14–15 fps、576×336 / 3 步 ≈10 fps（0.76–0.79 s/chunk，1152×672）；
-  最流畅档 288×168 / 2 步 ≈30–32 fps 但画面更软。2 步在 336×192 可用，在 576×336 会换帽/身份漂移（不能降步数）。
+- 默认档仍有损：360×192 + 2 步 + 精确 store + `first` 静态文本 + 静态 FP8 + VAE fp16，输出端 2x 放大 + 两级 USM 后
+  以 MJPEG q92 发送（放大/锐化是显示端增强，不增加生成细节；真实细节来自 360×192 的生成结果）。
+- **吞吐换清晰度**：新默认 360×192 / 2 步 live websocket 实测 26.4 fps（0.303 s/chunk，720×384）；
+  更清晰档 384×216 / 2 步 ≈21 fps（768×432）、432×240 / 3 步 ≈14–15 fps、576×336 / 3 步 ≈10 fps
+  （0.76–0.79 s/chunk，1152×672）；最流畅档 288×168 / 2 步 ≈30–32 fps 但画面更软。
+  2 步在 360×192 可用，在 576×336 会换帽/身份漂移（不能降步数）。
 - **“保持不动，正在稳定画面”频次**：来自人脸/人体门控与周期校准重置（`--kv-reset-frames`，旧 600 ≈ 20 s，
   新 1800 ≈ 60 s）+ 稳定帧数 24→12 + 位移/漂移容差放宽；若仍嫌频繁可再传 `--kv-reset-frames 0` 关闭周期重置，
   或关 UI 的“人脸检测”开关（同时失去防重影/多人保护）。

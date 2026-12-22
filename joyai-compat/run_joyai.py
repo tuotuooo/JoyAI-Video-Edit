@@ -7,9 +7,9 @@ Defaults select the tuned >=25 fps profile: native ATen operator layer
 (replacing the compiled joyomni_ops + pure-Python shim), hand-written NVRTC
 fused CUDA kernels, FP8 image/text linear layers via cuBLASLt
 (torch._scaled_mm), whole-chunk CUDA Graph replay, cuDNN autotune for the VAE
-conv3d stack, per-shape CUDA graphs for the causal VAE calls, 3-step inference
+conv3d stack, per-shape CUDA graphs for the causal VAE calls, 2-step inference
 with exact clean-KV store, static text-stream KV caching seeded from the real
-chunk-0 text pass, and no prompt enhancement.
+chunk-0 text pass, a fast fp16 output-sharpening chain, and no prompt enhancement.
 The operator layer is injected via PYTHONPATH before imports.
 """
 
@@ -88,18 +88,25 @@ ENV = {
     "JOYOMNI_FUSED_KV": "1",
     # browser uplink JPEG quality tier ("高"/auto-high was 0.6)
     "JOYOMNI_UI_UPLINK_QUALITY": "0.92",
-    # crisp enlargement before JPEG: 2x bicubic + mild unsharp mask (45%)
+    # crisp enlargement before JPEG: 2x bicubic fp16 chain + two unsharp passes
+    # (3x3 fine 70% + 5x5 medium-radius 35%); lap_var 3.4 -> ~6 on a 336x192
+    # raw frame, i.e. the "soft" look of the 2-step/low-res preset is mostly a
+    # post-process limit. The fp16 chain is also cheaper than the old fp32/u8
+    # round-trip, so the extra sharpening pass costs <3 ms/chunk.
     "JOYOMNI_POST_SCALE": "2",
-    "JOYOMNI_POST_USM": "45",
+    "JOYOMNI_POST_USM": "70",
+    "JOYOMNI_POST_USM2": "35",
 }
 
 DEFAULT_ARGS = [
     "--port", "8081",
-    # 336x192 + 2 steps + exact KV store: the highest-resolution preset that
-    # still holds >=25 fps live after the fused VAE-norm / fused-KV work
-    # (live bench 28.4 fps, output 672x384 after the 2x post upscale).
-    # 288x168/3 steps measured 22.6 fps live (below 25); 576x336/3 steps ~10 fps.
-    "--width", "336",
+    # 360x192 + 2 steps + exact KV store: the highest-resolution preset that
+    # still holds >=25 fps live (bench 26.4 fps, output 720x384 after the 2x
+    # post upscale). +7% generated pixels vs 336x192, plus a two-pass sharpen
+    # chain that removes most of the "soft" look without costing fps.
+    # 384x192/2 (25.1 sweep), 336x216/2 (25.3), 384x216/2 (~21 live) are slower;
+    # 288x168/3 steps measured 22.6 fps live (below 25); 576x336/3 ~10 fps.
+    "--width", "360",
     "--height", "192",
     "--num-inference-steps", "2",
     "--fps", "30",
@@ -192,7 +199,7 @@ def main() -> None:
     args = DEFAULT_ARGS + extra
     sys.argv = [str(ENTRY)] + args
     print("[compat] fast profile: native ATen ops + FP8 linear + CUDA Graph + NVRTC kernels")
-    print("[compat] quality preset: first-capture static text KV + 2-step + exact KV store + static FP8, 336x192 @30fps (2x post upscale + mild USM, MJPEG q92 both ways, VAE fp16)")
+    print("[compat] quality preset: first-capture static text KV + 2-step + exact KV store + static FP8, 360x192 @30fps (2x post upscale + 2-pass USM, MJPEG q92 both ways, VAE fp16)")
     print(f"[compat] launch: {ENTRY} {' '.join(args)}")
     runpy.run_path(str(ENTRY), run_name="__main__")
 

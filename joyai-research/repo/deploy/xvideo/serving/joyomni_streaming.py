@@ -1453,6 +1453,12 @@ class JoyOmniV2VStreamingSession:
         self._postprocess_queue = queue.Queue(maxsize=4)
         self._result_queue = queue.Queue()
         use_streams = torch.cuda.is_available()
+        # Compat knob: when set, every stage stream uses this CUDA priority
+        # instead of only the DiT stream being boosted to -1.  With a single
+        # GPU, boosting DiT starves the tiny postprocess/decode ops behind the
+        # next chunk's DiT graph (300 ms sync stalls every few chunks).
+        _prio_env = os.environ.get("JOYOMNI_STREAM_PRIORITY", "").strip()
+        _all_prio = int(_prio_env) if _prio_env else None
 
         def _stream_for(module_or_device, **kw):
             # Streams must live on the device their kernels run on; a cuda:0
@@ -1465,6 +1471,8 @@ class JoyOmniV2VStreamingSession:
             dev = torch.device(dev)
             if dev.type != "cuda":
                 return None
+            if _all_prio is not None and "priority" not in kw:
+                kw["priority"] = _all_prio
             return torch.cuda.Stream(device=dev, **kw)
 
         self._encode_stream = _stream_for(self.pipeline.vae)
@@ -1474,7 +1482,7 @@ class JoyOmniV2VStreamingSession:
         _ps_dev = _module_device(self.pseudo_encode_vae)
         self._pseudo_stream = _bg if _canonical_device(_ps_dev) == _canonical_device(_dec_dev) else _stream_for(_ps_dev)
         self._post_stream = _stream_for(self.postprocess_device)
-        self._dit_stream = _stream_for(self.device, priority=-1)
+        self._dit_stream = _stream_for(self.device, priority=-1 if _all_prio is None else _all_prio)
         self._workers = [
             threading.Thread(target=self._encode_worker, name="joyomni-vae-encode", daemon=True),
             threading.Thread(target=self._dit_worker, name="joyomni-dit-denoise", daemon=True),
@@ -2078,51 +2086,70 @@ class JoyOmniV2VStreamingSession:
         chunk_idx: int,
     ) -> list[bytes]:
         post_device = self.postprocess_device
-
-        chunk_decoded = decoded_pixels.to(device=post_device, dtype=torch.float32)
-        frames_u8 = (
-            (chunk_decoded / 2 + 0.5)
-            .clamp(0, 1)
-            .mul_(255.0)
-            .round_()
-            .clamp_(0, 255)
-            .to(torch.uint8)[0]
-            .permute(1, 2, 3, 0)
-            .contiguous()
-        )
-        # env-gated output post-process (default off): integer upscale + unsharp mask
-        # in 0..255 space before JPEG encoding -> crisper enlargement in the browser
-        _post_scale = int(os.environ.get("JOYOMNI_POST_SCALE", "1") or 1)
+        # env-gated output post-process (default off): integer upscale + unsharp
+        # masks in float [0,1] space before JPEG encoding -> crisper enlargement
+        _post_scale = float(os.environ.get("JOYOMNI_POST_SCALE", "1") or 1)
         _post_usm = float(os.environ.get("JOYOMNI_POST_USM", "0") or 0)
-        if _post_scale > 1 or _post_usm > 0:
+        _post_usm2 = float(os.environ.get("JOYOMNI_POST_USM2", "0") or 0)
+        frames_chw = None
+        if _post_scale > 1 or _post_usm > 0 or _post_usm2 > 0:
+            # Fast fp16 chain directly on the decoded tensor: avoids the old
+            # u8 -> fp32 round-trip and CHW/NHWC transposes (~2-3x cheaper).
             _pc = torch.nn.functional
-            _x = frames_u8.to(torch.float32).permute(0, 3, 1, 2).contiguous()  # (T,C,H,W)
+            _x = decoded_pixels.to(device=post_device, dtype=torch.float16)
+            _x = (_x * 0.5 + 0.5).clamp_(0, 1)
+            if _x.dim() == 5:
+                _x = _x[0]
+            _x = _x.permute(1, 0, 2, 3).contiguous()  # (T,C,H,W)
             if _post_scale > 1:
                 _x = _pc.interpolate(
-                    _x, scale_factor=float(_post_scale), mode="bicubic", align_corners=False
-                ).clamp_(0, 255)
+                    _x, scale_factor=_post_scale, mode="bicubic", align_corners=False
+                )
+            _c = _x.shape[1]
             if _post_usm > 0:
-                _c = _x.shape[1]
-                _k = torch.tensor(
+                _k1 = torch.tensor(
                     [[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]],
                     device=_x.device, dtype=_x.dtype,
                 ).view(1, 1, 3, 3) / 16.0
-                _blur = _pc.conv2d(_x, _k.repeat(_c, 1, 1, 1), padding=1, groups=_c)
-                _x = (_x + (_post_usm / 100.0) * (_x - _blur)).clamp_(0, 255)
-            frames_u8 = _x.round_().to(torch.uint8).permute(0, 2, 3, 1).contiguous()
+                _b1 = _pc.conv2d(_x, _k1.repeat(_c, 1, 1, 1), padding=1, groups=_c)
+                _x = _x + (_post_usm / 100.0) * (_x - _b1)
+            if _post_usm2 > 0:
+                _k2 = torch.tensor(
+                    [[1.0, 4.0, 6.0, 4.0, 1.0], [4.0, 16.0, 24.0, 16.0, 4.0],
+                     [6.0, 24.0, 36.0, 24.0, 6.0], [4.0, 16.0, 24.0, 16.0, 4.0],
+                     [1.0, 4.0, 6.0, 4.0, 1.0]],
+                    device=_x.device, dtype=_x.dtype,
+                ).view(1, 1, 5, 5) / 256.0
+                _b2 = _pc.conv2d(_x, _k2.repeat(_c, 1, 1, 1), padding=2, groups=_c)
+                _x = _x + (_post_usm2 / 100.0) * (_x - _b2)
+            frames_chw = (_x.clamp_(0, 1).float().mul_(255.0).add_(0.5)).to(torch.uint8).contiguous()
             del _x
+        else:
+            chunk_decoded = decoded_pixels.to(device=post_device, dtype=torch.float32)
+            frames_u8 = (
+                (chunk_decoded / 2 + 0.5)
+                .clamp(0, 1)
+                .mul_(255.0)
+                .round_()
+                .clamp_(0, 255)
+                .to(torch.uint8)[0]
+                .permute(1, 2, 3, 0)
+                .contiguous()
+            )
+            frames_chw = frames_u8.permute(0, 3, 1, 2).contiguous()
+            del chunk_decoded, frames_u8
+
         if self.runtime.lossless_output or self.settings.output_codec == "h264":
-            return list(frames_u8.cpu().numpy())
+            return list(frames_chw.permute(0, 2, 3, 1).cpu().numpy())
 
         quality = max(1, min(100, int(self.runtime.output_quality)))
         global _NVJPEG_OK
-        if _NVJPEG_OK and frames_u8.device.type == "cuda":
+        if _NVJPEG_OK and frames_chw.device.type == "cuda":
             started = time.perf_counter()
             try:
-                chw = frames_u8.permute(0, 3, 1, 2).contiguous()
-                torch.cuda.current_stream(chw.device).synchronize()
-                encoded = _tv_encode_jpeg(list(chw.unbind(0)), quality=quality)
-                torch.cuda.synchronize(chw.device)
+                torch.cuda.current_stream(frames_chw.device).synchronize()
+                encoded = _tv_encode_jpeg(list(frames_chw.unbind(0)), quality=quality)
+                torch.cuda.synchronize(frames_chw.device)
                 jpegs = [bytes(e.cpu().numpy()) for e in encoded]
                 if profile is not None:
                     profile["jpeg_encode_s"] = float(profile.get("jpeg_encode_s", 0.0)) + (
@@ -2133,7 +2160,7 @@ class JoyOmniV2VStreamingSession:
                 _NVJPEG_OK = False
                 print(f"#####[STREAM] nvJPEG encode failed, falling back to cv2: {exc!r}", flush=True)
 
-        arr = frames_u8.cpu().numpy()
+        arr = frames_chw.permute(0, 2, 3, 1).cpu().numpy()
         started = time.perf_counter()
 
         import cv2

@@ -33,6 +33,7 @@ async def main() -> None:
     ap.add_argument("--warmup", type=float, default=3.0)
     ap.add_argument("--quality", type=int, default=92)
     ap.add_argument("--save-dir", default="")
+    ap.add_argument("--profile", action="store_true", help="ask the server to include per-stage timings")
     args = ap.parse_args()
 
     import websockets
@@ -59,7 +60,7 @@ async def main() -> None:
             "use_pe": False, "detection_mode": "off", "seed": 42,
             "kv_reset_frames": 0, "output_quality": 92, "fps": args.fps,
             "output_codec": "mjpeg", "input_codec": "mjpeg",
-            "max_temporal_ids": 8, "freeze_kv_on_static": False, "profile_timings": False,
+            "max_temporal_ids": 8, "freeze_kv_on_static": False, "profile_timings": bool(args.profile),
             "ref_image": ref_url,
         }
         if args.steps > 0:
