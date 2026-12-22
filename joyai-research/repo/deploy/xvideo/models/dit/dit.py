@@ -402,7 +402,24 @@ class MMDoubleStreamBlock(nn.Module):
             if _cap is not None:
                 _cap.append((txt_k.detach().clone(), txt_v.detach().clone()))
 
-        if skip_text_stream:
+        _full_kv = False
+        _fkctx = getattr(self, "_fused_kv_ctx", None)
+        if skip_text_stream and _fkctx is not None:
+            # Fused KV buffer (compat layer, env-gated): the cached pool, the
+            # static txt K/V and the current img K/V share one persistent
+            # [1, L, H, D] buffer per layer laid out as [pool | img | txt] (same
+            # key order as the old cat chain); only the img zone is written
+            # here, which removes the two per-layer torch.cat copies of K and V.
+            _attn_k, _attn_v, _img_off = _fkctx
+            _kb = _attn_k[layer_idx]
+            _vb = _attn_v[layer_idx]
+            _kb[:, _img_off:_img_off + img_k.shape[1]].copy_(img_k)
+            _vb[:, _img_off:_img_off + img_v.shape[1]].copy_(img_v)
+            q = img_q
+            k = _kb
+            v = _vb
+            _full_kv = True
+        elif skip_text_stream:
             q = img_q
             k = img_k
             v = img_v
@@ -421,7 +438,9 @@ class MMDoubleStreamBlock(nn.Module):
         if kv_cache_writer is not None:
             kv_cache_writer(layer_idx, img_k_for_cache, img_v)
 
-        if kv_cache_assembler is not None:
+        if _full_kv:
+            cached_key = cached_value = None
+        elif kv_cache_assembler is not None:
             cached_key, cached_value = kv_cache_assembler(
                 layer_idx,
                 device=q.device,

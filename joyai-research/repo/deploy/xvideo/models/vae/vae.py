@@ -92,6 +92,24 @@ def swish(x: Tensor) -> Tensor:
     return x * torch.sigmoid(x)
 
 
+def _fused_norm(x: Tensor, norm_mod, swish_after: bool = False):
+    """Compat-layer hook: NVRTC-fused channel RMSNorm(+swish), env-gated.
+
+    Returns None (caller keeps the reference implementation) unless the
+    compatibility layer is loaded and JOYOMNI_VAE_FUSED_NORM is enabled.
+    """
+    if not getattr(norm_mod, "channel_first", False) or norm_mod.bias != 0.0:
+        return None
+    try:
+        import fused_kernels as _fk
+    except Exception:  # noqa: BLE001
+        return None
+    fn = getattr(_fk, "fused_vae_rmsnorm", None)
+    if fn is None:
+        return None
+    return fn(x, norm_mod.gamma, swish=swish_after, scale=norm_mod.scale)
+
+
 class RMSNorm(nn.Module):
     def __init__(self, dim: int, channel_first: bool = True, images: bool = False, bias: bool = False):
         super().__init__()
@@ -104,6 +122,9 @@ class RMSNorm(nn.Module):
         self.bias = nn.Parameter(torch.zeros(shape)) if bias else 0.0
 
     def forward(self, x: Tensor) -> Tensor:
+        fused = _fused_norm(x, self)
+        if fused is not None:
+            return fused
         return F.normalize(x, dim=1 if self.channel_first else -1) * self.scale * self.gamma + self.bias
 
 
@@ -196,8 +217,12 @@ class ResidualBlock(nn.Module):
     def forward(self, x, feat_cache: Tensor | None = None, feat_idx: int | None = None):
         shortcut = x
 
-        x = self.norm1(x)
-        x = swish(x)
+        _fn = _fused_norm(x, self.norm1, True)
+        if _fn is not None:
+            x = _fn
+        else:
+            x = self.norm1(x)
+            x = swish(x)
         if feat_cache is not None:
             idx = feat_idx[0]
             cache_x = x[:, :, -CACHE_T:, :, :].clone()
@@ -207,8 +232,12 @@ class ResidualBlock(nn.Module):
         else:
             x = self.conv1(x)
 
-        x = self.norm2(x)
-        x = swish(x)
+        _fn = _fused_norm(x, self.norm2, True)
+        if _fn is not None:
+            x = _fn
+        else:
+            x = self.norm2(x)
+            x = swish(x)
         if feat_cache is not None:
             idx = feat_idx[0]
             cache_x = x[:, :, -CACHE_T:, :, :].clone()
@@ -369,8 +398,12 @@ class Encoder(nn.Module):
             else:
                 x = block(x)
 
-        x = self.norm_out(x)
-        x = swish(x)
+        _fn = _fused_norm(x, self.norm_out, True)
+        if _fn is not None:
+            x = _fn
+        else:
+            x = self.norm_out(x)
+            x = swish(x)
         if feat_cache is not None:
             idx = feat_idx[0]
             cache_x = x[:, :, -CACHE_T:, :, :].clone()
@@ -451,8 +484,12 @@ class Decoder(nn.Module):
             else:
                 x = block(x, feat_cache=feat_cache, feat_idx=feat_idx)
 
-        x = self.norm_out(x)
-        x = swish(x)
+        _fn = _fused_norm(x, self.norm_out, True)
+        if _fn is not None:
+            x = _fn
+        else:
+            x = self.norm_out(x)
+            x = swish(x)
         if feat_cache is not None:
             idx = feat_idx[0]
             cache_x = x[:, :, -CACHE_T:, :, :].clone()

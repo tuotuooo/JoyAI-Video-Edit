@@ -77,6 +77,15 @@ ENV = {
     # pseudo encode) through per-shape CUDA graphs: identical outputs, fewer
     # kernel launches (~20-30ms/chunk at 576x336).
     "JOYOMNI_VAE_GRAPH": "1",
+    # NVRTC-fused VAE RMSNorm(+swish): upstream F.normalize promotes fp16 -> fp32
+    # under autocast, so every residual block ran swish/adds in fp32 and re-cast
+    # to fp16 at the next conv. One fused fp32-math/fp16-IO pass per norm:
+    # decode 172 -> 104 ms, encode 93 -> 51 ms, pseudo 21 -> 13 ms (1-ULP diffs).
+    "JOYOMNI_VAE_FUSED_NORM": "1",
+    # DiT fused attention KV buffer: pool + static txt + img K/V in one persistent
+    # per-layer buffer instead of two torch.cat copies of K/V per layer per step
+    # (cats were ~50 ms/chunk in the eager kernel profile).
+    "JOYOMNI_FUSED_KV": "1",
     # browser uplink JPEG quality tier ("高"/auto-high was 0.6)
     "JOYOMNI_UI_UPLINK_QUALITY": "0.92",
     # crisp enlargement before JPEG: 2x bicubic + mild unsharp mask (45%)

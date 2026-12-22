@@ -31,6 +31,7 @@ async def main() -> None:
     ap.add_argument("--seconds", type=float, default=12.0)
     ap.add_argument("--warmup", type=float, default=3.0)
     ap.add_argument("--quality", type=int, default=92)
+    ap.add_argument("--save-dir", default="")
     args = ap.parse_args()
 
     import websockets
@@ -75,6 +76,9 @@ async def main() -> None:
                         state["frames_out"] += 1
                         state["bytes"] += len(msg)
                         state["times"].append(now)
+                        if args.save_dir:
+                            Path(args.save_dir).mkdir(parents=True, exist_ok=True)
+                            (Path(args.save_dir) / "last.jpg").write_bytes(bytes(msg))
                         if state["size"] is None:
                             try:
                                 state["size"] = Image.open(io.BytesIO(msg)).size

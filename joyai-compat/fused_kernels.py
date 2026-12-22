@@ -304,6 +304,67 @@ extern "C" __global__ void add_gate_bf16(
         reinterpret_cast<Vec8*>(y)[idx] = o;
     }
 }
+
+__device__ __forceinline__ float h2f(unsigned short h) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+    return f;
+}
+__device__ __forceinline__ unsigned short f2h(float f) {
+    unsigned short o;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(o) : "f"(f));
+    return o;
+}
+
+// VAE channel-first RMSNorm (F.normalize over dim=1 * sqrt(C) * gamma + bias=0)
+// optionally fused with swish, fp16 in/out, fp32 math.  One block (128 threads)
+// per spatial position (t,h,w); each thread owns up to 8 channels kept in
+// registers between the norm reduction and the write-back.  Generic strides so
+// both channel-first and channels_last_3d tensors are handled in place.
+extern "C" __global__ void vae_rmsnorm_swish_f16(
+    const unsigned short* __restrict__ x,
+    const unsigned short* __restrict__ gamma,
+    unsigned short* __restrict__ y,
+    int C, int npix, int sc, int st, int sh, int sw, int W, int HW,
+    float scale, float eps, int do_swish)
+{
+    const int p = blockIdx.x;
+    if (p >= npix) return;
+    const int t = p / HW;
+    const int rem = p - t * HW;
+    const int h = rem / W;
+    const int w = rem - h * W;
+    const int base = t * st + h * sh + w * sw;
+    const int tid = threadIdx.x;
+    float v[8];
+    float ss = 0.0f;
+    int n = 0;
+    for (int c = tid; c < C; c += blockDim.x) {
+        float f = h2f(x[base + c * sc]);
+        v[n++] = f;
+        ss += f * f;
+    }
+    __shared__ float red[8];
+    ss = warp_sum(ss);
+    if ((tid & 31) == 0) red[tid >> 5] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        const int nw = (blockDim.x + 31) >> 5;
+        for (int i = 0; i < nw; ++i) tot += red[i];
+        red[0] = tot;
+    }
+    __syncthreads();
+    const float norm = sqrtf(red[0]);
+    const float denom = norm > eps ? norm : eps;
+    int k = 0;
+    for (int c = tid; c < C; c += blockDim.x) {
+        float yv = (v[k++] / denom) * scale;
+        yv = yv * h2f(gamma[c]);
+        if (do_swish) yv = yv / (1.0f + expf(-yv));
+        y[base + c * sc] = f2h(yv);
+    }
+}
 """
 
 _MOD: Optional[NvrtcModule] = None
@@ -538,6 +599,50 @@ def fused_add_gate_bf16(residual: torch.Tensor, x: torch.Tensor, gate: torch.Ten
         )
     except Exception as exc:  # noqa: BLE001
         print(f"[compat] add_gate kernel launch failed: {exc!r}", flush=True)
+        return None
+    return out
+
+
+def vae_fused_norm_enabled() -> bool:
+    return os.environ.get("JOYOMNI_VAE_FUSED_NORM", "0").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def fused_vae_rmsnorm(x: torch.Tensor, gamma: torch.Tensor, *, swish: bool, scale: float,
+                      eps: float = 1e-12) -> Optional[torch.Tensor]:
+    """Fused VAE channel-first RMSNorm (+swish) for fp16 [1, C, T, H, W].
+
+    Upstream ``RMSNorm`` does ``F.normalize(x, dim=1) * scale * gamma + bias``;
+    under fp16 autocast ``F.normalize`` promotes to fp32, so every residual
+    block ran swish/adds in fp32 and re-cast to fp16 at the next conv (6+ extra
+    memory passes per norm).  This single pass keeps fp32 math but fp16 I/O.
+    Returns None when disabled / unsupported (caller keeps the original path).
+    """
+    if not vae_fused_norm_enabled():
+        return None
+    mod = _module()
+    if mod is None:
+        return None
+    if x.dtype != torch.float16 or x.dim() != 5 or x.shape[0] != 1:
+        return None
+    C = int(x.shape[1])
+    if C > 1024 or C % 1 != 0:
+        return None
+    if gamma.dtype != torch.float16 or gamma.numel() != C or not gamma.is_contiguous():
+        return None
+    B, _, T, H, W = x.shape
+    npix = T * H * W
+    sc, st, sh, sw = (int(s) for s in x.stride()[1:5])
+    out = torch.empty_strided(x.shape, x.stride(), dtype=x.dtype, device=x.device)
+    try:
+        mod.launch(
+            "vae_rmsnorm_swish_f16",
+            grid=(npix, 1, 1),
+            block=(128, 1, 1),
+            args=[x, gamma, out, C, npix, sc, st, sh, sw, int(W), int(H * W),
+                  float(scale), float(eps), int(1 if swish else 0)],
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"[compat] vae_rmsnorm_swish kernel launch failed: {exc!r}", flush=True)
         return None
     return out
 

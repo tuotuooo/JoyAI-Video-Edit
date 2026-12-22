@@ -14,20 +14,28 @@
    （`zero` 模式只用 prompt embedding 做零阶缓存，编辑指令会失效，已弃用）。
 6. **精确 KV store**（`JOYOMNI_KVSTORE_APPROX=0`）：2 步去噪后再跑一次 img-only store 前向写入 clean K/V。
    近似 store（复用最后一步去噪的 K/V）在 2 步下最后一步输入噪声仍很大（sigma≈0.84），画质明显变差，默认关闭。
-7. **清晰度档工作点（最新默认）**：576×336 + 3 步 + 精确 store + first 静态文本（吞吐约 8 fps），
+7. **清晰度档工作点（最新默认）**：576×336 + 3 步 + 精确 store + first 静态文本（吞吐约 10.2–10.6 fps），
    外加“清晰度增强包”：下行/上行强制 MJPEG（避开浏览器默认的 H.264 crf20，比 JPEG q92 低约 8 dB）、
    JPEG 输出质量 60→92、浏览器上行 JPEG 质量 0.6→0.92、VAE 由 bf16 改 fp16（同速、解码误差对 fp32 从 59.4→68.4 dB）、
    输出端 2x 双三次放大 + 轻微 USM 锐化（45%，输出 1152×672）。更低/更快的档位见“使用”。
+8. **VAE 融合 RMSNorm(+swish) 内核**（`JOYOMNI_VAE_FUSED_NORM=1`）：上游 `F.normalize` 在 fp16 autocast 下被提升到
+   fp32，导致每个 residual block 的 swish/add 都在 fp32 上多跑好几遍显存；NVRTC 内核 `vae_rmsnorm_swish_f16` 用 fp32 数学、
+   fp16 I/O 一次算完 norm(+swish)。decode 172→104 ms、encode 93→51 ms、pseudo 21→13 ms，对 fp32 真值精度与原路径相同
+   （decode maxdiff 3.2e-3 vs 2.9e-3，encode 相同 1.19e-2）。
+9. **DiT 融合 KV 缓冲**（`JOYOMNI_FUSED_KV=1`）：每层一个持久 `[pool | img | txt]` KV 缓冲（顺序与旧
+   `cat(pool, cat(img, txt))` 完全一致），只把当前 img K/V 拷进尾段，去掉每层每步 2 次 `torch.cat`（profile 中
+   K/V cat 合计 ~47 ms/chunk）；输出与基线**逐位一致**（实测 PSNR 228 dB / max_abs 0）。
 
 ## 当前状态（已验证）
 
 - 官方服务跑在 **`http://127.0.0.1:8081/`**，默认即清晰度档：
   `576×336`、`--num-inference-steps 3`、`--fps 30`、`--output-quality 92`、`--downlink-codec mjpeg`、
   `--uplink-codec mjpeg`、`JOYOMNI_STATIC_TEXT_MODE=first`、`JOYOMNI_KVSTORE_APPROX=0`、
-  `JOYOMNI_VAE_PRECISION=fp16`、`JOYOMNI_VAE_GRAPH=1`、`JOYOMNI_UI_UPLINK_QUALITY=0.92`、`JOYOMNI_POST_SCALE=2`、`JOYOMNI_POST_USM=45`；
+  `JOYOMNI_VAE_PRECISION=fp16`、`JOYOMNI_VAE_GRAPH=1`、`JOYOMNI_VAE_FUSED_NORM=1`、`JOYOMNI_FUSED_KV=1`、
+  `JOYOMNI_UI_UPLINK_QUALITY=0.92`、`JOYOMNI_POST_SCALE=2`、`JOYOMNI_POST_USM=45`；
   启动日志会打印 `img=fp8 (40/40), txt=fp8 (40/40)`、`STATIC-TEXT cached txt KV ...`
   （chunk 0 结束后还有 `STATIC-TEXT captured real txt KV from chunk0: steps=3 ...`）、
-  `#####[GRAPH] captured whole-chunk graph ... (approx_kvstore=0)`。
+  `#####[GRAPH] captured whole-chunk graph ... (approx_kvstore=0, fused_kv=1)`。
 - 新增文件：
   - `static_text.py`：静态文本 KV 构建（`build_static_text_kv`）、按步设置（`set_static_text_step`）与
     chunk 0 真实 K/V 捕获（`reset_txt_capture` / `collect_txt_capture`，`JOYOMNI_STATIC_TEXT_MODE=first`）。
@@ -43,14 +51,21 @@
   - `bench_ws.py`：模拟浏览器的持续推帧 websocket 吞吐基准（`--seconds/--warmup/--fps`，打印稳态 chunk 周期、
     输出帧率、输出帧尺寸与平均字节数）。
   - `bench.py`：单配置端到端流式基准；`quality_ab.py`：KV 近似 A/B。
+  - `profile_ops.py`：eager 全链路逐 kernel 归因（`JOYOMNI_CUDA_GRAPH=0 JOYOMNI_VAE_GRAPH=0`，导出 chrome trace）。
+  - `vaeprobe.py`：VAE-only 微基准（融合 RMSNorm 开关的耗时与数值差）；`verify_opt.py`：确定性 A/B 对照工具
+    （同进程前后固定 seed + 后验均值 + 确定性 cuDNN 算法；`--compare A B` 打印 PSNR）。
 - 对官方文件的必要侵入（全部由环境变量开关控制，默认值见下）：
-  - `xvideo/models/dit/dit.py`：`MMDoubleStreamBlock` 的 `skip_text_stream` 分支支持追加 `_static_txt_kv`；
-    动态文本路径按需记录每层 txt K/V（`_txt_kv_capture`）。
-  - `xvideo/serving/graph_runner.py`：静态文本缓冲 + 1-step 近似开关 + 图内 capture 逻辑。
+  - `xvideo/models/dit/dit.py`：`MMDoubleStreamBlock` 的 `skip_text_stream` 分支支持追加 `_static_txt_kv`
+    与融合 KV 缓冲分支（`_fused_kv_ctx`，跳过两次 cat）；动态文本路径按需记录每层 txt K/V（`_txt_kv_capture`）。
+  - `xvideo/models/vae/vae.py`：`_fused_norm` 钩子（`JOYOMNI_VAE_FUSED_NORM`，把 `RMSNorm` 与相邻 swish 换成
+    `fused_kernels.vae_rmsnorm_swish_f16`，不可用时回退原路径）。
+  - `xvideo/serving/graph_runner.py`：静态文本缓冲 + 1-step 近似开关 + 融合 KV 缓冲（`JOYOMNI_FUSED_KV`，
+    `attn_k/v`、`_write_txt_kv`、commit/seed 写 attn 缓冲）+ 图内 capture 逻辑。
   - `xvideo/serving/joyomni_streaming.py`：会话级静态文本缓存 + chunk 0 真实 txt K/V 捕获 +
     `JOYOMNI_PROMPT_MAX_TOKENS` + 近似开关；`JOYOMNI_VAE_PRECISION` 覆盖 VAE 精度（默认 bf16 不变）；
     `JOYOMNI_VAE_GRAPH` 用按形状缓存的 CUDA Graph 重放 encode/decode/pseudo 三个 VAE 调用（默认关，数值逐位一致）；
     `_pack_decoded_pixels` 内 env-gated 输出后处理（`JOYOMNI_POST_SCALE` / `JOYOMNI_POST_USM`，默认关闭）。
+    `_graph_key` 含 `fused_kv` 标志，图按该标志区分。
   - `xvideo/serving/serve_joyomni_streaming.py`：`_load_index_html` 内 env-gated 上行 JPEG 质量档位改写
     （`JOYOMNI_UI_UPLINK_QUALITY`，默认关闭）。
   - `deploy/joyomni_ops/joyomni_ops/__init__.py`：早已替换为兼容 shim（原件备份 `.orig`）。
@@ -59,6 +74,33 @@
   官方代码与论文在 `../joyai-research/`。
 
 ## 性能实测
+
+### 第 17 轮：全链路内核分解 + 两项融合优化（576×336 / 3 步）
+
+`profile_ops.py`（eager，`JOYOMNI_CUDA_GRAPH=0 JOYOMNI_VAE_GRAPH=0`，见 `profile_ops.log`）按 CUDA stream 把每 chunk 拆到 kernel：
+
+- **DiT 流 ~515 ms**（每 chunk 4 次前向 = 3 去噪 + 1 store）：nvjet FP8 GEMM ~370 ms（最大头，无法再省）、
+  cuDNN SDPA flash ~42 ms、`CatArrayBatchedCopy(_vectorized)` K/V cat **~47 ms**、Gelu 20 ms、FP8 cast ~21 ms、
+  `qk_norm_rope` 13 ms、`ln_mod`/`add_gate`/`layer_norm` 等其余 ~25 ms。
+- **decode VAE ~172 ms**：隐式 GEMM conv ~58 ms，其余近一半是 fp32 elementwise 链（Mul/Add/sigmoid/Fill/Memcpy/DtoD）——
+  根因是上游 `RMSNorm` 的 `F.normalize` 在 fp16 autocast 下被提升到 fp32，后续 swish/add 全部变成 fp32 再于下一 conv 转回 fp16。
+- **encode VAE ~88 ms、pseudo ~7.5 ms、nvjpeg ~2.7 ms**：同样有一半是上述 fp32 链。
+
+据此落地两项优化（均可单独开关回退）：
+
+| 配置（确定性 A/B，见 `vaeprobe.log` / `diag_*` 记录） | dit_s | vae_decode_s | vae_encode_s | 合计/chunk |
+|---|---|---|---|---|
+| 上一版（两开关=0） | 0.561 | 0.166 | 0.087 | ~0.816 s（live 8.88 fps） |
+| 两开关=1（新默认） | 0.498–0.533 | 0.103–0.106 | 0.047 | ~0.65 s（live **10.2–10.6 fps**） |
+
+- 显存不是瓶颈：64 GB 专用显存下峰值 ~44/109.7 GiB；加显存不增加算力，FP8 GEMM 已接近理论速率。
+- 试过/否决的方向：跨 chunk 持久化 VAE 特征缓存（每次调用 T 都 < chunk_size，上游总走 first_chunk 整窗路径，缓存不复用）；
+  SDPA 换 Blackwell 专用 attentions（本机 PyTorch 无 FA4/Sage，triton 不可用）；近似 store / 2 步（漂移，已否决）；
+  降分辨率/降步数（属换档位，非无损提速，见下文扫参）。
+- 附注：该 pipeline 对 VAE 数值的 ~1e-4 差异经 FP8 3 步量化后会被放大成不同的采样结果（跨进程即便确定性设置也可能
+  得到不同脸），因此 VAE 侧优化用“对 fp32 真值的误差”验收：融合路径 decode maxdiff 3.2e-3 / encode 1.19e-2，
+  与原 fp16-autocast 路径的 2.9e-3 / 1.19e-2 同级（MSE 8.68e-8 vs 8.66e-8、3.78e-6 vs 3.77e-6）。
+  KV 融合缓冲因保持 `[pool | img | txt]` 键顺序，输出与基线逐位一致。
 
 ### 清晰度档扫参（当前默认 576×336 / 3 步 + 清晰度增强包，RV2V 带参考图 `032fa073…`）
 
@@ -256,6 +298,8 @@ JOYOMNI_STATIC_TEXT_MODE=zero JOYOMNI_KVSTORE_APPROX=1 JOYOMNI_KVSTORE_APPROX_1S
 | `JOYOMNI_CUDNN_BENCHMARK` | 1 | VAE conv3d 的 cuDNN autotune |
 | `JOYOMNI_VAE_PRECISION` | fp16 | VAE 精度（官方默认 bf16；fp16 同速、对 fp32 误差 68.4 vs 59.4 dB，编码 latent 误差小 10 倍） |
 | `JOYOMNI_VAE_GRAPH` | 1 | 1=VAE encode/decode/pseudo 按形状缓存 CUDA Graph 重放（输出逐位一致；576×336 下省约 20–30 ms/chunk） |
+| `JOYOMNI_VAE_FUSED_NORM` | 1 | 1=NVRTC 融合 VAE RMSNorm(+swish)（fp32 数学/fp16 IO）；decode 172→104 ms、encode 93→51 ms、pseudo 21→13 ms，精度与 fp16 参考路径相同 |
+| `JOYOMNI_FUSED_KV` | 1 | 1=DiT 每层单个持久 `[pool\|img\|txt]` KV 缓冲，去掉每层每步 2 次 `torch.cat`（~47 ms/chunk）；与基线逐位一致 |
 | `JOYOMNI_UI_UPLINK_QUALITY` | 0.92 | 改写浏览器“上传清晰度-高/自动高”档的 JPEG 质量（原始硬编码 0.6） |
 | `JOYOMNI_POST_SCALE` | 2 | 输出端整数倍双三次放大（1=关；2 时 576×336→1152×672） |
 | `JOYOMNI_POST_USM` | 45 | 输出端 USM 锐化百分比（0=关；45 为轻微锐化，80+ 会出现光晕） |
@@ -279,8 +323,9 @@ python bench_vae.py
 
 - 默认档仍有损：576×336 + 3 步 + 精确 store + `first` 静态文本 + 静态 FP8 + VAE fp16，输出端 2x 放大+USM 45 后
   以 MJPEG q92 发送（放大/锐化是显示端增强，不增加生成细节；真实细节来自 576×336 的生成结果）。
-- **吞吐换清晰度**：576×336 / 3 步每 chunk 约 0.85–1.0 s（≈9 fps），比 432×240 / 3 步（≈14 fps）再慢 40%；
-  30 fps 只是输出节奏，靠前端丢帧/排队平滑，实际画面节奏约 9 fps。要更流畅用 `--width 432 --height 240`
+- **吞吐换清晰度**：576×336 / 3 步每 chunk 约 0.65 s 串行 GPU 功（live websocket 周期约 0.76–0.79 s，≈10.2–10.6 fps；
+  上一轮为 8.88 fps），比 432×240 / 3 步（≈14 fps）再慢 33%；
+  30 fps 只是输出节奏，靠前端丢帧/排队平滑，实际画面节奏约 10 fps。要更流畅用 `--width 432 --height 240`
   （14 fps）或 `--width 528 --height 264`（10.8 fps）；576×336 下 2 步会漂移，不能降步数。
 - **加显存 ≠ 加帧率**：64 GB 专用显存下服务峰值只用到约 42/65.5 GB，瓶颈是 GPU 算力（DiT 4 次前向 + VAE）；
   3 步近似 KV store（省一次前向）在 576×336 上实测发散（vs 精确 store 仅 8.95 dB / mean_abs 54），不可用。

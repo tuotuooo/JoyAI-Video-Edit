@@ -17,6 +17,9 @@ KVSTORE_APPROX_ENV = "JOYOMNI_KVSTORE_APPROX"
 # Allow the same approximation with a single denoise step (input is pure
 # noise, so the cached K/V is noisy): experimental, off by default.
 KVSTORE_APPROX_1STEP_ENV = "JOYOMNI_KVSTORE_APPROX_1STEP"
+# Fused attention KV buffer: pool + static txt + current img K/V in one
+# persistent buffer per layer (removes the two per-layer torch.cat copies).
+FUSED_KV_ENV = "JOYOMNI_FUSED_KV"
 
 # The captured graph's KV pool is laid out as exactly [sink, prev1(, ref)]:
 # an eager window [0, k-1, k] of this length is the only shape it can serve.
@@ -33,6 +36,10 @@ def kvstore_approx_enabled() -> bool:
 
 def kvstore_approx_1step_enabled() -> bool:
     return os.environ.get(KVSTORE_APPROX_1STEP_ENV, "0").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def fused_kv_enabled() -> bool:
+    return os.environ.get(FUSED_KV_ENV, "0").strip().lower() in {"1", "true", "yes", "on"}
 
 
 class StreamingGraphRunner:
@@ -57,6 +64,8 @@ class StreamingGraphRunner:
         self.num_layers = len(transformer.double_blocks)
         heads = int(transformer.config.heads_num)
         head_dim = int(transformer.config.hidden_size) // heads
+        self.heads = heads
+        self.head_dim = head_dim
 
         self.chunk_tokens = chunk_tokens
         self.ref_tokens = int(ref_tokens)
@@ -108,6 +117,14 @@ class StreamingGraphRunner:
         # copying new prompt cache values into these buffers.
         self.static_txt_steps: Optional[list] = None
         self._static_kv_sig: Any = None
+        # Fused KV buffer state (set up in capture when enabled).
+        self.fused_kv = False
+        self.img_off = 0
+        self.txt_off = 0
+        self.img_len = 0
+        self.attn_len = 0
+        self.attn_k: Optional[torch.Tensor] = None
+        self.attn_v: Optional[torch.Tensor] = None
 
     def load_static_txt_kv(self, steps: list, sig: Any = None) -> bool:
         """Copy a session's cached txt K/V into the graph's static buffers."""
@@ -187,10 +204,12 @@ class StreamingGraphRunner:
 
         def run_commit():
             seg = slice(self.prev1_off, self.prev1_off + self.chunk_tokens)
+            k_dst = self.attn_k if self.fused_kv else self.pool_k
+            v_dst = self.attn_v if self.fused_kv else self.pool_v
             for li in range(self.num_layers):
                 roped = apply_rotary_emb(self.stage_k[li], (self.commit_cos, self.commit_sin))
-                self.pool_k[li, :, seg].copy_(roped)
-                self.pool_v[li, :, seg].copy_(self.stage_v[li])
+                k_dst[li, :, seg].copy_(roped)
+                v_dst[li, :, seg].copy_(self.stage_v[li])
 
         ts_vals = [float(t) for t in timesteps]
         dt_vals = [float(sigmas[i + 1] - sigmas[i]) for i in range(len(ts_vals))]
@@ -202,16 +221,40 @@ class StreamingGraphRunner:
             and (len(ts_vals) >= 2 or kvstore_approx_1step_enabled())
         )
 
+        # Fused KV buffer needs the static text K/V (denoise forwards run with
+        # skip_text_stream=True) and is incompatible with approx-store.
+        self.fused_kv = bool(fused_kv_enabled() and static_on and not use_approx)
+        if self.fused_kv:
+            # Layout [pool | img | txt] matches the old torch.cat order
+            # cat([cached_pool, cat([img, txt])]) so the attention kernel sees
+            # keys in exactly the same order (bit-comparable to the baseline).
+            self.img_len = 2 * self.chunk_tokens  # current chunk + ref chunk latent
+            self.img_off = self.pool_len
+            self.txt_off = self.pool_len + self.img_len
+            self.attn_len = self.txt_off + self.txt_len
+            self.attn_k = torch.zeros(
+                self.num_layers, 1, self.attn_len, self.heads, self.head_dim,
+                device=self.device, dtype=self.dtype)
+            self.attn_v = torch.zeros_like(self.attn_k)
+
+        def _set_fused_ctx(ctx):
+            for block in tf.double_blocks:
+                block._fused_kv_ctx = ctx
+
         def run_full():
             lat32 = self.in_noise.to(torch.float32)
             tf._graph_kv_assembler = self._pool_assembler
             tf._graph_kv_writer = None
+            _set_fused_ctx(None)
             n_ts = len(ts_vals)
             for i, (t_val, dt) in enumerate(zip(ts_vals, dt_vals)):
                 self.in_latent.copy_(lat32.to(self.dtype))
                 self.in_timestep.fill_(t_val)
                 if static_on:
                     _set_blocks(self.static_txt_steps[i])
+                if self.fused_kv:
+                    self._write_txt_kv(self.static_txt_steps[i])
+                    _set_fused_ctx((self.attn_k, self.attn_v, self.img_off))
                 # Approx mode: the last denoise pass already computes pre-rope
                 # img K/V for this chunk, so capture it into the stage buffers
                 # instead of paying for a separate run_store() pass.
@@ -219,6 +262,7 @@ class StreamingGraphRunner:
                     tf._graph_kv_writer = self._stage_writer
                 pred = run_denoise()
                 tf._graph_kv_writer = None
+                _set_fused_ctx(None)
                 if static_on:
                     _set_blocks(None)
                 lat32 = lat32 + pred.to(torch.float32) * dt
@@ -243,15 +287,24 @@ class StreamingGraphRunner:
         finally:
             tf._graph_kv_assembler = None
             tf._graph_kv_writer = None
+            _set_fused_ctx(None)
 
         torch.cuda.synchronize(self.device)
         self.ready = True
         static_gib = sum(t.numel() * t.element_size() for t in (
-            self.pool_k, self.pool_v, self.stage_k, self.stage_v, self.pub_k, self.pub_v)) / 2 ** 30
+            self.pool_k, self.pool_v, self.stage_k, self.stage_v, self.pub_k, self.pub_v,
+            *(() if self.attn_k is None else (self.attn_k, self.attn_v)))) / 2 ** 30
         print(f"#####[GRAPH] captured whole-chunk graph in {time.time() - t0:.1f}s "
               f"(static bufs {static_gib:.2f} GiB, txt_len={self.txt_len}, "
               f"ref_tokens={self.ref_tokens}, mti={self.max_temporal_ids}, "
-              f"approx_kvstore={int(use_approx)})", flush=True)
+              f"approx_kvstore={int(use_approx)}, fused_kv={int(self.fused_kv)})", flush=True)
+
+    def _write_txt_kv(self, step_kv) -> None:
+        """Copy one denoise step's static txt K/V into the fused buffer's txt zone."""
+        zone = slice(self.txt_off, self.txt_off + self.txt_len)
+        for li in range(self.num_layers):
+            self.attn_k[li, :, zone].copy_(step_kv[li][0])
+            self.attn_v[li, :, zone].copy_(step_kv[li][1])
 
     def bind_session(self, token: int, prompt_embeds: torch.Tensor) -> None:
         self.in_prompt.copy_(prompt_embeds.to(dtype=self.dtype))
@@ -276,6 +329,8 @@ class StreamingGraphRunner:
 
     def _seed_segment(self, chunk_store: dict, off: int, length: int,
                       freqs: Optional[tuple[torch.Tensor, torch.Tensor]]) -> None:
+        k_dst = self.attn_k if self.fused_kv else self.pool_k
+        v_dst = self.attn_v if self.fused_kv else self.pool_v
         for li in range(self.num_layers):
             entry = chunk_store[li]
             k = entry["key"].to(device=self.device, dtype=self.dtype)
@@ -284,8 +339,8 @@ class StreamingGraphRunner:
                 if freqs is None:
                     raise RuntimeError("graph seed: pre-rope entry in a no-rope segment")
                 k = apply_rotary_emb(k, freqs)
-            self.pool_k[li, :, off:off + length].copy_(k)
-            self.pool_v[li, :, off:off + length].copy_(v)
+            k_dst[li, :, off:off + length].copy_(k)
+            v_dst[li, :, off:off + length].copy_(v)
 
     def seed_from_cache(self, scope_store: dict, *, sink_mem_id: int,
                         prev1_mem_id: int, prev1_pos: int, ref_mem_id: Optional[int]) -> None:

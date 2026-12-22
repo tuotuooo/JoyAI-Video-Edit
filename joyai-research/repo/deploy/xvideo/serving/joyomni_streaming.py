@@ -22,6 +22,7 @@ from xvideo.models.pipeline import (
 from xvideo.serving.graph_runner import (
     GRAPH_WINDOW_CHUNKS,
     StreamingGraphRunner,
+    fused_kv_enabled,
     graph_env_enabled,
     kvstore_approx_1step_enabled,
     kvstore_approx_enabled,
@@ -1021,6 +1022,7 @@ class JoyOmniV2VStreamingSession:
             int(self.settings.num_inference_steps),
             int(kvstore_approx_enabled()) + 2 * int(kvstore_approx_1step_enabled()),
             int(getattr(self, "_static_text_steps", None) is not None),
+            int(fused_kv_enabled()),
         )
 
     def _maybe_prepare_graph_runner(self) -> None:
