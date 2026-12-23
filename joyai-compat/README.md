@@ -580,6 +580,47 @@ python bench_vae.py
 store 直写 prev1 pool（`JOYOMNI_DIRECT_COMMIT=1`，单元验证 maxdiff=0）、
 store 末层跳过无用尾段（`JOYOMNI_SKIP_STORE_TAIL=1`）。画质逐位保持。
 
+## 统一内存计算受限路线：帧级缓存与按需计算（第 42–45 轮）
+
+按「超级芯片 + 128GB 统一内存」路线逐项核查并落地：
+
+| 路线项 | 本机核查结论 | 处置 |
+|---|---|---|
+| P0.1 模型蒸馏/结构化剪枝 | 本地仅一份 31 GB DiT（`joyai_video_edit_dit_1101_face++.pth`，16.26B 参数，已是 2 步 SA-DMD 蒸馏），无更小/剪枝/LoRA 权重与训练管线；2 步已最优，3 步反而走离训练分布 | 不可在当前部署内落地，保留原全精度检查点 |
+| P0.2 大容量缓存检索替代计算 | 会话内严格帧缓存可行；跨会话语义检索需 KV 快照序列化 | **已落地会话内严格帧缓存**；跨会话留作后续 |
+| P1.3 帧级动态计算分配 | 原有 `freeze_kv_on_static` 只冻结 KV 锚点，仍每 chunk 跑满去噪+VAE | **已落地静态帧输出直接复用** |
+| P1.4 削减非 DiT 计算 | 条件编码已 `static_text_mode=first` + ref KV 预填；剩余 VAE enc 59 ms + dec 132 ms + pseudo 约 200 ms/chunk | 缓存命中时与 DiT 一并跳过 |
+| P2.5 序列并行 | `torch.cuda.device_count()==1`（48 SM / sm_121），无第二 die 可见，NPU 不参与 | 本机不适用 |
+| P2.6 统一内存驻留配额 | DiT 31 GB + VAE 1.5 GB + 文本编码器 16 GB（CPU offload），CUDA Graph 静态缓冲 3.5 GiB，静态文本 KV 442 MiB，帧缓存 <1 MiB；峰值约 45–61 / 109.7 GiB | 增加 `JOYOMNI_PROFILE` 命名档位 |
+
+### 严格无损帧缓存实现
+
+- `JOYOMNI_FRAME_CACHE=1`（默认开）、`JOYOMNI_FRAME_CACHE_TOL=0.6`（默认 0.6，设 0 为逐字节严格档），
+  或 `JOYOMNI_PROFILE=maxmax|exact|recompute`。
+- 每个真实 chunk 结束后缓存 `(全分辨率 RGB blake2b 摘要, q95 JPEG 字节, profile, 64×36 灰度签名)`。
+- 新 chunk 全部帧的摘要逐字节相同时直接把缓存 JPEG 入队；容差档额外要求
+  **逐帧 64×36 灰度 MAD ≤ 0.6 且 max ≤ 3.0**，只放过均匀传感器噪点，
+  眨眼等局部真实动作（实测 max 6–70）会被拒绝。
+- 缓存命中时**不运行 DiT、VAE、pseudo-encode，且完全不修改 `chunk_idx`、KV pool、RoPE 位置与随机数发生器状态**；
+  下一次真实运动 chunk 从与未命中时完全相同的状态继续，零漂移。输出字节与上一个真实 chunk 完全一致，画质不降。
+
+### A/B 实测（624×360 / 2 步 / 全 bf16 / 1248×720 q95）
+
+| 输入 | 缓存 | 稳态输出帧率 | 命中/真实 chunk |
+|---|---|---:|---|
+| 动态随机缩放平移（压测对抗输入） | OFF | 8.32 fps | — |
+| 动态随机缩放平移 | ON (tol=0.6) | **8.50 fps** | 0 / 105（零影响） |
+| 完全静止 | OFF | 8.63 fps | — |
+| 完全静止 | ON | **23.99 fps**（上行 24 fps 封顶） | 高命中 |
+| 静止 + ±2/255 均匀噪点 | ON (tol=0.6) | **24.82 fps** | 240 / 9 |
+| 静止 + ±4/255 均匀噪点 | ON (tol=0.6) | **24.04 fps** | 264 / 9 |
+| 静止 + 每 12 帧一次局部眨眼块 | ON (tol=0.6) | 9.07 fps | **0 / 113**（正确拒绝） |
+
+静态缓存 ON/OFF 的 `lap_var@1248×720` 为 33.04 / 34.43，目视对比见 `frame_cache_ab.png`：
+下排两格（静止输入）明显好于上排（随机缩放裁剪对抗输入）——画质差异主要来自输入构图稳定性，
+在静止基础上缓存复用又消除了逐 chunk 新噪声造成的轻微抖动。回退：`JOYOMNI_FRAME_CACHE=0`
+或 `JOYOMNI_PROFILE=recompute`；严格逐字节档：`JOYOMNI_FRAME_CACHE_TOL=0` / `JOYOMNI_PROFILE=exact`。
+
 ## 已知限制与权衡
 
 - 默认档为**全输出画质档**（624×360 / 2 步 / 全 bf16 / 精确 store / first 静态文本 / VAE fp16，

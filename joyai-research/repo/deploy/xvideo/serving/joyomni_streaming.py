@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import queue
 import threading
@@ -30,6 +31,13 @@ from xvideo.serving.graph_runner import (
 from xvideo.utils import _dynamic_resize_from_bucket, seed_everything
 
 DEFAULT_REFERENCE_IMG_IV2V_BASESIZE = 768
+# Strict quality-preserving frame cache: when an incoming chunk's decoded RGB
+# frames are byte-identical (or within a conservative per-frame MAD tolerance)
+# to the last fully computed chunk, reuse its exact output JPEG bytes and skip
+# DiT + VAE entirely.  KV state is left untouched, so the next real motion chunk
+# continues from the identical pool/temporal positions with zero drift.
+FRAME_CACHE_ENV = "JOYOMNI_FRAME_CACHE"
+FRAME_CACHE_TOL_ENV = "JOYOMNI_FRAME_CACHE_TOL"
 
 try:
     import static_text as _static_text_mod
@@ -586,6 +594,13 @@ class JoyOmniV2VStreamingSession:
         self._prev_static_gray: np.ndarray | None = None
         self._static_anchor_id: int | None = None
 
+        self.frame_cache_enabled = os.environ.get(FRAME_CACHE_ENV, "1").strip().lower() in {
+            "1", "true", "yes", "on"
+        }
+        self.frame_cache_tol = max(0.0, float(os.environ.get(FRAME_CACHE_TOL_ENV, "0") or 0))
+        # Atomically swapped tuple: (frame digests, cached JPEGs, profile, gray sig|None)
+        self._frame_cache_state: tuple[tuple[bytes, ...], list[bytes], dict[str, Any], Any] | None = None
+
         self.target_dtype = PRECISION_TO_TYPE[self.cfg.dit_precision]
         self.vae_dtype = PRECISION_TO_TYPE[self.cfg.vae_precision]
         self.vae_autocast_enabled = self.vae_dtype != torch.float32
@@ -656,6 +671,7 @@ class JoyOmniV2VStreamingSession:
             "decoded_pixel_chunks": 0,
             "pseudo_encoded_chunks": 0,
             "postprocessed_chunks": 0,
+            "frame_cache_hits": 0,
             "returned_results": 0,
         }
 
@@ -703,6 +719,74 @@ class JoyOmniV2VStreamingSession:
             if callable(clear_cache):
                 clear_cache()
 
+    @staticmethod
+    def _frame_cache_digest(frames: list[Image.Image]) -> tuple[bytes, ...]:
+        """Full-resolution RGB digest: no small motion can slip past the exact check."""
+        return tuple(hashlib.blake2b(fr.tobytes(), digest_size=16).digest() for fr in frames)
+
+    @staticmethod
+    def _frame_cache_gray(frames: list[Image.Image]) -> np.ndarray:
+        return np.stack([
+            np.asarray(fr.convert("L").resize((64, 36)), dtype=np.float32)
+            for fr in frames
+        ], axis=0)
+
+    def _try_frame_cache_hit(
+        self,
+        chunk_frames: list[Image.Image],
+        chunk_metas: list[dict[str, Any]],
+    ) -> bool:
+        """Reuse exact cached JPEGs for an identical (or strictly near-identical) chunk.
+
+        No DiT, VAE, or KV mutation is performed: chunk_idx is deliberately not
+        advanced, so the next real chunk sees exactly the same pool, RoPE
+        positions and generator state as if the static chunks had not occurred.
+        """
+        state = self._frame_cache_state
+        if (
+            not self.frame_cache_enabled
+            or state is None
+            or self._result_queue is None
+            or self.chunk_idx <= 0
+        ):
+            return False
+        cached_digests, jpegs, cached_profile, cached_gray = state
+        cur_digests = self._frame_cache_digest(chunk_frames)
+        exact = cur_digests == cached_digests
+        used_tol = 0.0
+        if not exact:
+            if self.frame_cache_tol <= 0 or cached_gray is None:
+                return False
+            cur_gray = self._frame_cache_gray(chunk_frames)
+            if cur_gray.shape != cached_gray.shape:
+                return False
+            diff = np.abs(cur_gray - cached_gray)
+            per_frame_mad = np.mean(diff, axis=(1, 2))
+            # Uniform sensor noise only: reject localized real motion (e.g. an
+            # eye blink changes few pixels by a lot, so mean alone would miss it).
+            per_frame_max = np.max(diff, axis=(1, 2))
+            if not bool(np.all(per_frame_mad <= self.frame_cache_tol)
+                        and np.all(per_frame_max <= self.frame_cache_tol * 5.0)):
+                return False
+            used_tol = float(per_frame_mad.max())
+        profile = dict(cached_profile)
+        profile["cache_hit"] = 1
+        profile["cache_hit_chunk_idx"] = self.chunk_idx
+        profile["cache_exact"] = int(exact)
+        profile["cache_mad"] = used_tol
+        self._result_queue.put(StreamingChunkResult(
+            profile=profile,
+            source_metas=self._align_source_metas(chunk_metas, len(jpegs)),
+            elapsed=0.0,
+            jpegs=list(jpegs),
+            valid_count=None,
+        ))
+        # Balance inflight_chunks() = submitted_chunks - returned_results once
+        # the output pump drains this cached result.
+        self._inc_debug_counter("submitted_chunks")
+        self._inc_debug_counter("frame_cache_hits")
+        return True
+
     @torch.no_grad()
     def push_frame(
         self,
@@ -724,6 +808,8 @@ class JoyOmniV2VStreamingSession:
             chunk_metas = self.pending_metas[:n]
             del self.pending_frames[:n]
             del self.pending_metas[:n]
+            if self._try_frame_cache_hit(chunk_frames, chunk_metas):
+                continue
             self._submit_async_chunk(chunk_frames, chunk_metas)
         results = self._drain_async_results() if drain_results else []
         self._raise_worker_error_if_needed()
@@ -744,6 +830,11 @@ class JoyOmniV2VStreamingSession:
         self._raise_worker_error_if_needed()
 
     def close(self, timeout: float = 5.0) -> None:
+        hits = self._debug_counters.get("frame_cache_hits", 0)
+        if hits:
+            print(f"#####[FRAME-CACHE] exact/tolerance reuse hits={hits} "
+                  f"real_chunks={self._debug_counters.get('postprocessed_chunks', 0)} "
+                  f"tol={self.frame_cache_tol}", flush=True)
         self._stop_async_workers(timeout)
         if torch.cuda.is_available():
             devices = {str(self.device), str(self.postprocess_device)}
@@ -1906,6 +1997,14 @@ class JoyOmniV2VStreamingSession:
                     len(decoded.job.source_frames),
                     n_out,
                 )
+                if self.frame_cache_enabled and packed:
+                    self._frame_cache_state = (
+                        self._frame_cache_digest(decoded.job.source_frames),
+                        list(packed),
+                        dict(decoded.job.profile),
+                        self._frame_cache_gray(decoded.job.source_frames)
+                        if self.frame_cache_tol > 0 else None,
+                    )
                 self._set_debug_state("postprocess", "put_result_queue", decoded.job.chunk_idx)
                 self._queue_put(self._result_queue,
                     StreamingChunkResult(

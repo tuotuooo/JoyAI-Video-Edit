@@ -33,6 +33,9 @@ async def main() -> None:
     ap.add_argument("--warmup", type=float, default=3.0)
     ap.add_argument("--quality", type=int, default=92)
     ap.add_argument("--save-dir", default="")
+    ap.add_argument("--static", action="store_true", help="send byte-identical frames to exercise the frame cache")
+    ap.add_argument("--jitter", type=float, default=0.0, help="pixel jitter amplitude (0-255) added per frame")
+    ap.add_argument("--blink-every", type=int, default=0, help="insert a localized blink-like patch every N frames")
     ap.add_argument("--profile", action="store_true", help="ask the server to include per-stage timings")
     args = ap.parse_args()
 
@@ -45,7 +48,8 @@ async def main() -> None:
     ref_url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
 
     sid = uuid.uuid4().hex
-    state = {"started": False, "frames_out": 0, "times": [], "chunks": [], "size": None, "bytes": 0}
+    state = {"started": False, "frames_out": 0, "times": [], "chunks": [], "size": None, "bytes": 0,
+             "cache_hits": 0, "cache_misses": 0}
     t0 = time.time()
 
     async with websockets.connect(f"ws://127.0.0.1:{args.port}/ws", max_size=None, open_timeout=30) as ws:
@@ -95,6 +99,12 @@ async def main() -> None:
                             send_state["w"], send_state["h"] = int(data["width"]), int(data["height"])
                             print(f"[bench_ws] started {send_state['w']}x{send_state['h']} "
                                   f"out={data.get('output_codec')} in={data.get('input_codec')}", flush=True)
+                        elif t == "output_frame":
+                            prof = data.get("profile") or {}
+                            if prof.get("cache_hit"):
+                                state["cache_hits"] += 1
+                            elif prof.get("chunk_idx") is not None:
+                                state["cache_misses"] += 1
                         elif t == "chunk_done":
                             now = time.time() - t0
                             state["chunks"].append((now, int(data.get("count", 0)), float(data.get("server_residence_s", 0.0))))
@@ -121,13 +131,34 @@ async def main() -> None:
             t_start = time.time()
             i = 0
             period = 1.0 / args.fps
+            static_frame = None
             while not stop_send.is_set() and not done.is_set():
-                t = i * 0.12
-                zoom = 1.35 - 0.15 * (0.5 + 0.5 * np.sin(t * 0.6))
-                cw, ch = int(w * zoom), int(h * zoom)
-                cx = (big.width - cw) * (0.5 + 0.25 * np.sin(t * 0.9))
-                cy = (big.height - ch) * max(0.0, 0.5 + 0.25 * np.cos(t * 0.7))
-                fr = big.crop((int(cx), int(cy), int(cx) + cw, int(cy) + ch)).resize((w, h), Image.BILINEAR)
+                if args.static:
+                    if static_frame is None:
+                        t = 0.12
+                        zoom = 1.35 - 0.15 * (0.5 + 0.5 * np.sin(t * 0.6))
+                        cw, ch = int(w * zoom), int(h * zoom)
+                        cx = (big.width - cw) * (0.5 + 0.25 * np.sin(t * 0.9))
+                        cy = (big.height - ch) * max(0.0, 0.5 + 0.25 * np.cos(t * 0.7))
+                        static_frame = big.crop((int(cx), int(cy), int(cx) + cw, int(cy) + ch)).resize((w, h), Image.BILINEAR)
+                    fr = static_frame
+                    if args.jitter > 0:
+                        arr = np.asarray(fr, dtype=np.int16)
+                        rng = np.random.default_rng(i + 1)
+                        arr = np.clip(arr + rng.integers(-int(args.jitter), int(args.jitter) + 1,
+                                                         size=arr.shape, dtype=np.int16), 0, 255).astype(np.uint8)
+                        fr = Image.fromarray(arr, "RGB")
+                else:
+                    t = i * 0.12
+                    zoom = 1.35 - 0.15 * (0.5 + 0.5 * np.sin(t * 0.6))
+                    cw, ch = int(w * zoom), int(h * zoom)
+                    cx = (big.width - cw) * (0.5 + 0.25 * np.sin(t * 0.9))
+                    cy = (big.height - ch) * max(0.0, 0.5 + 0.25 * np.cos(t * 0.7))
+                    fr = big.crop((int(cx), int(cy), int(cx) + cw, int(cy) + ch)).resize((w, h), Image.BILINEAR)
+                if args.blink_every > 0 and (i + 1) % args.blink_every == 0:
+                    arr = np.asarray(fr, dtype=np.int16).copy()
+                    arr[int(h * 0.42):int(h * 0.47), int(w * 0.44):int(w * 0.50), :] -= 90
+                    fr = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGB")
                 b = io.BytesIO()
                 fr.save(b, format="JPEG", quality=args.quality)
                 await ws.send(json.dumps({"session_id": sid, "type": "frame_meta", "seq": i + 1,
@@ -162,7 +193,8 @@ async def main() -> None:
             print(f"[bench_ws] chunk_done (t, count, residence_s): "
                   + ", ".join(f"({t:.1f},{n},{r:.2f})" for t, n, r in ch[-8:]))
     print(f"[bench_ws] RESULT: elapsed={t_end:.1f}s chunks={len(ch)} frames_out={state['frames_out']} "
-          f"frame_size={state['size']} avg_bytes={state['bytes'] // max(1, state['frames_out'])}")
+          f"frame_size={state['size']} avg_bytes={state['bytes'] // max(1, state['frames_out'])} "
+          f"cache_hits={state['cache_hits']} cache_misses={state['cache_misses']}")
 
 
 if __name__ == "__main__":

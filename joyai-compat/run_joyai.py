@@ -94,6 +94,15 @@ ENV = {
     # per-layer buffer instead of two torch.cat copies of K/V per layer per step
     # (cats were ~50 ms/chunk in the eager kernel profile).
     "JOYOMNI_FUSED_KV": "1",
+    # Quality-preserving frame cache (P0.2 cache retrieval / P1.3 dynamic
+    # compute): byte-identical input chunks reuse the last real output JPEGs
+    # with zero DiT/VAE/KV work; TOL=0.6 additionally absorbs uniform webcam
+    # sensor noise via a strict per-frame mean+dual max check on 64x36 luma
+    # (localized motion such as a blink is rejected). Static scenes run at the
+    # input frame rate with the exact same bf16 full-output quality; motion
+    # chunks always take the full compute path.
+    "JOYOMNI_FRAME_CACHE": "1",
+    "JOYOMNI_FRAME_CACHE_TOL": "0.6",
     # browser uplink JPEG quality tier ("高"/auto-high was 0.6)
     "JOYOMNI_UI_UPLINK_QUALITY": "0.95",
     # browser downlink quality tiers: UI Q_TIERS=[20,40,60] capped even "auto"
@@ -178,6 +187,16 @@ DEFAULT_ARGS = [
 
 def apply_compat_env() -> None:
     """Apply default env switches (existing environment wins) + runtime patches."""
+    # Named unified-memory workload profiles (all preserve full bf16 quality;
+    # they only pick frame-cache strictness, not quantization or resolution):
+    #   maxmax   : exact + narrow-tolerance cache (default, best live fps)
+    #   exact    : byte-identical cache only (tol=0, zero tolerance)
+    #   recompute: frame cache disabled (A/B baseline)
+    _profile = os.environ.setdefault("JOYOMNI_PROFILE", "maxmax").lower()
+    if _profile == "exact":
+        os.environ.setdefault("JOYOMNI_FRAME_CACHE_TOL", "0")
+    elif _profile == "recompute":
+        os.environ.setdefault("JOYOMNI_FRAME_CACHE", "0")
     for key, value in ENV.items():
         os.environ.setdefault(key, value)
     os.environ.setdefault("TORCHDYNAMO_DISABLE", "1")
@@ -241,7 +260,8 @@ def main() -> None:
     extra = sys.argv[1:]
     args = DEFAULT_ARGS + extra
     sys.argv = [str(ENTRY)] + args
-    print("[compat] quality-first profile: full bf16 DiT (no FP8) + native ATen ops + NVRTC kernels + CUDA Graph + fused VAE/KV")
+    print(f"[compat] quality-first profile={os.environ.get('JOYOMNI_PROFILE', 'maxmax')}: "
+          "full bf16 DiT (no FP8) + native ATen ops + NVRTC kernels + CUDA Graph + fused VAE/KV")
     _post_desc = (
         "2x bicubic + local character composite"
         if os.environ.get("JOYOMNI_LOCAL_COMP", "0") == "1"
