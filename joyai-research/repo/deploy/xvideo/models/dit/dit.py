@@ -438,6 +438,17 @@ class MMDoubleStreamBlock(nn.Module):
         if kv_cache_writer is not None:
             kv_cache_writer(layer_idx, img_k_for_cache, img_v)
 
+        # Exact clean-KV store only needs K/V (already written above).  The
+        # last block's attention output, MLP, final norm and lm_head are never
+        # consumed by the caller, so skip that tail in the captured store graph.
+        # Bit-identical for every downstream tensor.
+        if (
+            kv_cache_writer is not None
+            and getattr(self, "_graph_store_skip_tail", False)
+            and layer_idx == getattr(self, "_graph_store_last_idx", -1)
+        ):
+            return img, txt
+
         if _full_kv:
             cached_key = cached_value = None
         elif kv_cache_assembler is not None:

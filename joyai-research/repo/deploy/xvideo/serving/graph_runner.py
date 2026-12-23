@@ -150,6 +150,23 @@ class StreamingGraphRunner:
         self.stage_k[layer_idx].copy_(key[:, :self.chunk_tokens])
         self.stage_v[layer_idx].copy_(value[:, :self.chunk_tokens])
 
+    def _store_direct_writer(self, layer_idx, key, value):
+        """Commit clean K/V straight into the prev1 pool segment during store.
+
+        The old path staged pre-rope K/V into stage_k/stage_v and then ran a
+        separate run_commit() pass applying RoPE + two more copies.  This does
+        the same RoPE and writes the identical bytes in one pass, saving ~256 MB
+        of GPU memory traffic per chunk.  Bit-identical to the staged path.
+        """
+        seg = slice(self.prev1_off, self.prev1_off + self.chunk_tokens)
+        k_dst = self.attn_k if self.fused_kv else self.pool_k
+        v_dst = self.attn_v if self.fused_kv else self.pool_v
+        roped = apply_rotary_emb(
+            key[:, :self.chunk_tokens], (self.commit_cos, self.commit_sin)
+        )
+        k_dst[layer_idx, :, seg].copy_(roped)
+        v_dst[layer_idx, :, seg].copy_(value[:, :self.chunk_tokens])
+
     def capture(self, *, timesteps: torch.Tensor, sigmas: torch.Tensor) -> None:
         tf = self.transformer
         t0 = time.time()
@@ -237,6 +254,18 @@ class StreamingGraphRunner:
                 device=self.device, dtype=self.dtype)
             self.attn_v = torch.zeros_like(self.attn_k)
 
+        # Bit-exact lossless store optimizations (env-gated for A/B):
+        # direct_commit folds run_commit()'s RoPE + pool copy into the store
+        # K/V writer; skip_store_tail drops the last block's unused attention
+        # output/MLP/final projection in the store forward.
+        self.direct_commit = bool(
+            not use_approx and os.environ.get("JOYOMNI_DIRECT_COMMIT", "1") == "1"
+        )
+        self.skip_store_tail = bool(
+            not use_approx and os.environ.get("JOYOMNI_SKIP_STORE_TAIL", "1") == "1"
+        )
+        tf._graph_store_last_idx = self.num_layers - 1
+
         def _set_fused_ctx(ctx):
             for block in tf.double_blocks:
                 block._fused_kv_ctx = ctx
@@ -245,6 +274,7 @@ class StreamingGraphRunner:
             lat32 = self.in_noise.to(torch.float32)
             tf._graph_kv_assembler = self._pool_assembler
             tf._graph_kv_writer = None
+            tf._graph_store_skip_tail = False
             _set_fused_ctx(None)
             n_ts = len(ts_vals)
             for i, (t_val, dt) in enumerate(zip(ts_vals, dt_vals)):
@@ -269,12 +299,17 @@ class StreamingGraphRunner:
             if not use_approx:
                 self.in_store_latent.copy_(lat32.to(self.dtype))
                 tf._graph_kv_assembler = None
-                tf._graph_kv_writer = self._stage_writer
+                tf._graph_kv_writer = (
+                    self._store_direct_writer if self.direct_commit else self._stage_writer
+                )
+                tf._graph_store_skip_tail = self.skip_store_tail
                 try:
                     run_store()
                 finally:
                     tf._graph_kv_writer = None
-            run_commit()
+                    tf._graph_store_skip_tail = False
+            if not self.direct_commit:
+                run_commit()
             return lat32
 
         try:
@@ -287,6 +322,7 @@ class StreamingGraphRunner:
         finally:
             tf._graph_kv_assembler = None
             tf._graph_kv_writer = None
+            tf._graph_store_skip_tail = False
             _set_fused_ctx(None)
 
         torch.cuda.synchronize(self.device)
@@ -297,7 +333,9 @@ class StreamingGraphRunner:
         print(f"#####[GRAPH] captured whole-chunk graph in {time.time() - t0:.1f}s "
               f"(static bufs {static_gib:.2f} GiB, txt_len={self.txt_len}, "
               f"ref_tokens={self.ref_tokens}, mti={self.max_temporal_ids}, "
-              f"approx_kvstore={int(use_approx)}, fused_kv={int(self.fused_kv)})", flush=True)
+              f"approx_kvstore={int(use_approx)}, fused_kv={int(self.fused_kv)}, "
+              f"direct_commit={int(self.direct_commit)}, skip_store_tail={int(self.skip_store_tail)})",
+              flush=True)
 
     def _write_txt_kv(self, step_kv) -> None:
         """Copy one denoise step's static txt K/V into the fused buffer's txt zone."""

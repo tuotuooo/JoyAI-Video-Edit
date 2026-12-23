@@ -81,6 +81,15 @@ ENV = {
     # to fp16 at the next conv. One fused fp32-math/fp16-IO pass per norm:
     # decode 172 -> 104 ms, encode 93 -> 51 ms, pseudo 21 -> 13 ms (1-ULP diffs).
     "JOYOMNI_VAE_FUSED_NORM": "1",
+    # Equal CUDA stream priority: the dedicated -1 priority DiT stream used to
+    # starve concurrent VAE/postprocess kernels, adding periodic sync stalls.
+    # Bit-identical math, smoother chunk pacing (+2% steady fps at 624x360).
+    "JOYOMNI_STREAM_PRIORITY": "0",
+    # Bit-exact lossless store-graph optimizations: fold run_commit()'s RoPE +
+    # pool write into the clean-KV store writer, and skip the last block's
+    # unused attention/MLP/final-proj tail in the store forward.
+    "JOYOMNI_DIRECT_COMMIT": "1",
+    "JOYOMNI_SKIP_STORE_TAIL": "1",
     # DiT fused attention KV buffer: pool + static txt + img K/V in one persistent
     # per-layer buffer instead of two torch.cat copies of K/V per layer per step
     # (cats were ~50 ms/chunk in the eager kernel profile).

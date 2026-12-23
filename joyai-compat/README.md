@@ -491,6 +491,9 @@ JOYOMNI_STATIC_TEXT_MODE=zero JOYOMNI_KVSTORE_APPROX=1 JOYOMNI_KVSTORE_APPROX_1S
 | `JOYOMNI_VAE_GRAPH` | 1 | 1=VAE encode/decode/pseudo 按形状缓存 CUDA Graph 重放（输出逐位一致；576×336 下省约 20–30 ms/chunk） |
 | `JOYOMNI_VAE_FUSED_NORM` | 1 | 1=NVRTC 融合 VAE RMSNorm(+swish)（fp32 数学/fp16 IO）；decode 172→104 ms、encode 93→51 ms、pseudo 21→13 ms，精度与 fp16 参考路径相同 |
 | `JOYOMNI_FUSED_KV` | 1 | 1=DiT 每层单个持久 `[pool\|img\|txt]` KV 缓冲，去掉每层每步 2 次 `torch.cat`（~47 ms/chunk）；与基线逐位一致 |
+| `JOYOMNI_STREAM_PRIORITY` | 0 | CUDA 流优先级（0=所有阶段等优先级，避免 DiT 独占高优先级饿死并发 VAE/JPEG；逐位无损，稳态 +2% 且 chunk 抖动更低；设 -1 回退旧 DiT 高优先级） |
+| `JOYOMNI_DIRECT_COMMIT` | 1 | 1=精确 clean-KV store 时直接把 RoPE 后的 K/V 写入 prev1 pool 段，省掉 stage_k/stage_v 中转和独立 run_commit（~256 MB/chunk 显存流量）；单元验证与旧路径逐位一致 |
+| `JOYOMNI_SKIP_STORE_TAIL` | 1 | 1=store 前向最后一层跳过不被消费的 attention/MLP/final-proj 尾段（K/V 已写入）；逐位无损 |
 | `JOYOMNI_UI_UPLINK_QUALITY` | 0.95 | 改写浏览器“上传清晰度-高/自动高”档的 JPEG 质量（原始硬编码 0.6） |
 | `JOYOMNI_UI_DOWNLINK_TIERS` | 60,85,95 | 改写浏览器“下传清晰度”三档 `Q_TIERS`（原始硬编码 `[20,40,60]`，连“自动”和“高”都只有 q60，会覆盖服务端 `--output-quality`）；默认空=保持原样 |
 | `JOYOMNI_UI_RES_NOTICE` | 自定义文案 | 格式 `中文\|English`，env-gated 改写浏览器顶部“本演示运行在 {res} 而非模型原生 1248×720，画质下降”的黄色横幅；默认空=官方原文 |
@@ -547,17 +550,44 @@ python bench_vae.py
 - **帧率完全从无损方向获得**：保留 NVRTC 融合内核、VAE 融合 RMSNorm+swish、DiT 融合 KV、
   VAE/DiT CUDA Graph、静态文本 KV、精确 KV store，并去掉 nvJPEG 路径上的全设备
   `torch.cuda.synchronize()`（原本隔 chunk 被迫等待并发 DiT，造成约 0.5 s 纯 stall；
-  现 `jpeg` 0.52 s → 0.06–0.08 s）。实测 **9.1–10.3 fps**，约为用户最初认可的
-  8 GB 显存 bf16 部署（4.2–4.8 fps）的 2 倍；相同画质与分辨率下再提帧率受 GPU 带宽上限约束，
-  只能靠量化/降分辨率/减步数，均与本档「全输出」目标冲突，故不再默认采用。
+  现 `jpeg` 0.52 s → 0.06–0.08 s）；第 40–41 轮又加入等优先级流、store 直写 pool 和
+  store 末层尾段裁剪（均逐位无损）。稳态 live 实测 **8.3–8.8 fps**（短窗口含排队突发可达
+  9–10 fps），约为用户最初认可的 8 GB 显存 bf16 部署（4.2–4.8 fps）的 2 倍。
+  eager 逐 kernel 剖析与持续负载实测证明已触到本机 GPU 算力天花板（见下节）。
+
+### 全精度帧率天花板剖析（第 40–41 轮）
+
+用 `profile_ops.py --width 624 --height 360 --steps 2` 对单 chunk 做 eager 逐 kernel 归因
+（`profile_ops_maxmax.log` / `profile_ops_trace.json`），总 GPU kernel 时间 **922.7 ms**：
+
+| 类别 | ms/chunk | 占比 |
+|---|---:|---:|
+| DiT bf16 GEMM（nvjet_sm121_tst_mma，480 次） | 551.5 | 59.8% |
+| VAE conv3d（cuDNN xmma，两条流） | 135.0 | 14.6% |
+| DiT SDPA flash（cuDNN，120 次） | 43.0 | 4.7% |
+| GELU / 融合 LN/RoPE/add-gate / 拷贝等 | 193.2 | 20.9% |
+
+硬件上限验证：持续满载 bf16 GEMM 时 GPU 95% 利用率、~2.1 GHz、~50 W，实测 **56.1 TFLOPS**，
+单次大 GEMM 峰值 **61.5 TFLOPS**；DiT 的 480 次 GEMM 已经跑在这个速率上，即**算力已打满**。
+同时稳态吞吐 8.3–8.8 fps ⇒ 8/8.4 ≈ 0.95 s/chunk，与 0.923 s GPU kernel 总功基本吻合（利用率 >95%），
+所以调度/重叠已无实质余量。逐项排查结论：
+
+- SDPA 后端：`CUDNN 1.228 ms` < `FLASH 1.298 ms` < `EFFICIENT 3.084 ms`（当前已选最快）。
+- BLAS 后端：`cublas` 与 `cublaslt` 同速；`CUBLASLT_WORKSPACE_SIZE=256` MiB 反而略慢（8.29 vs 8.47 fps）。
+- 近似 KV store / 1 步 / FP8 / 降分辨率均为降质路径，按全输出要求全部排除。
+
+因此只保留了三项逐位无损改动：等优先级流（`JOYOMNI_STREAM_PRIORITY=0`，稳态 8.31→8.47 fps 且 jitter 降低）、
+store 直写 prev1 pool（`JOYOMNI_DIRECT_COMMIT=1`，单元验证 maxdiff=0）、
+store 末层跳过无用尾段（`JOYOMNI_SKIP_STORE_TAIL=1`）。画质逐位保持。
 
 ## 已知限制与权衡
 
 - 默认档为**全输出画质档**（624×360 / 2 步 / 全 bf16 / 精确 store / first 静态文本 / VAE fp16，
   2× bicubic → 1248×720，MJPEG q95，**零量化、零锐化、零局部合成**）；
   输出端 2× 放大是整数倍显示放大，不增加生成端高频，真实细节来自 624×360 全精度生成结果。
-- **吞吐与画质的取舍**：全输出档 live websocket 实测 9.1–10.3 fps（chunk 周期 1.14–1.6 s，8 帧/chunk，
-  显存 60.8/109.7 GiB）。可选折中档（均需显式改 env/参数）：开启静态 FP8 可到 ~11 fps、360×192/2 步 + FP8 +
+- **吞吐与画质的取舍**：全输出档 live websocket 稳态实测 8.3–8.8 fps（8 帧/chunk；服务端单 chunk
+  常驻 1.55–1.70 s，多阶段流水重叠后等效 0.95–1.05 s/chunk，显存 60.8/109.7 GiB）。
+  可选折中档（均需显式改 env/参数）：开启静态 FP8 可到 ~11 fps、360×192/2 步 + FP8 +
   USM/CAS 可到 ≥25 fps、432×240/3 步 ≈14–15 fps、576×336/3 步 ≈10 fps；
   2 步在 624×360 可用，在 576×336 会换帽/身份漂移（不能降步数）。
 - **“保持不动，正在稳定画面”频次**：来自人脸/人体门控与周期校准重置（`--kv-reset-frames`，旧 600 ≈ 20 s，
@@ -571,9 +601,9 @@ python bench_vae.py
   `--downlink-codec mjpeg --uplink-codec mjpeg` 即可，但画质会下降（crf20 比 q95 低约 10 dB）。
 - 浏览器“下载清晰度”三档按钮已由 `JOYOMNI_UI_DOWNLINK_TIERS=60,85,95` 改写为 60/85/95（默认高/自动=q95，
   与服务端 `--output-quality 95` 一致，不会再被旧 UI 的 q60 悄悄覆盖）。
-- **播放节奏 ≠ 生成吞吐**：前端队列按 `--fps 24` 平滑播放；全输出档受 bf16 权重读取带宽限制，
-  每 chunk 3 次 DiT 前向（2 去噪 + 1 store）实测约 0.75–1.05 s，吞吐 9.1–10.3 fps。
-  要 ≥25 fps 必须量化或降分辨率/步数，不符合全输出档目标。
+- **播放节奏 ≠ 生成吞吐**：前端队列按 `--fps 24` 平滑播放；全输出档每 chunk 3 次 DiT 前向
+  （2 去噪 + 1 store）叠加 VAE，稳态吞吐 8.3–8.8 fps。要 ≥25 fps 必须量化或降分辨率/步数，
+  不符合全输出档目标。
 - 极小分辨率（≤240×144）下模型构图会漂移（镜头持续推近或停在衣袍上不跟脸），不建议低于 288×168 当默认。
 - **`bench_ws.py` 的 `last.jpg` 不能用来评判画质**：它合成的是对抗性输入（参考图 `032fa073` 明代帝王肖像 + 源帧 `0d0ce291` 白底蓝西装男，再做 1.35× 随机裁剪/平移），
   两者姿态/画风/服装完全不匹配且源帧被裁掉头脚；输出出现“脸被裁、五官拉长、衣服破碎、大片白底”属该退化输入下的结构崩坏，
