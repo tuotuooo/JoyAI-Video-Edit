@@ -190,6 +190,12 @@ def apply_compat_env() -> None:
     # cuDNN autotune for the causal VAE conv3d stack (opt-in via env)
     if os.environ.get("JOYOMNI_CUDNN_BENCHMARK", "0").lower() in {"1", "true", "yes", "on"}:
         torch.backends.cudnn.benchmark = True
+        # Configurable cuDNN algo search cap.  Exhaustive (0) finds slightly
+        # faster sm80 xmma conv3d kernels on sm_121 but adds >4 min to startup,
+        # so keep PyTorch's cap=10 as the default and allow opt-in via env.
+        torch.backends.cudnn.benchmark_limit = int(
+            os.environ.get("JOYOMNI_CUDNN_BENCHMARK_LIMIT", "10")
+        )
 
     os.environ["PYTHONPATH"] = os.pathsep.join(
         [str(SHIM), str(DEPLOY), os.environ.get("PYTHONPATH", "")]

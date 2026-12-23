@@ -119,6 +119,8 @@ class StreamingGraphRunner:
         self._static_kv_sig: Any = None
         # Fused KV buffer state (set up in capture when enabled).
         self.fused_kv = False
+        self.qkv_scatter = False
+        self._fused_ctx = None
         self.img_off = 0
         self.txt_off = 0
         self.img_len = 0
@@ -253,6 +255,13 @@ class StreamingGraphRunner:
                 self.num_layers, 1, self.attn_len, self.heads, self.head_dim,
                 device=self.device, dtype=self.dtype)
             self.attn_v = torch.zeros_like(self.attn_k)
+            # Fused one-pass QKV split + QK RMSNorm/RoPE + V scatter straight
+            # into the [pool|img|txt] planes (bit-identical, env-gated).
+            self.qkv_scatter = (
+                os.environ.get("JOYOMNI_QKV_SCATTER", "1").strip().lower()
+                in {"1", "true", "yes", "on"}
+            )
+            self._fused_ctx = (self.attn_k, self.attn_v, self.img_off, self.qkv_scatter)
 
         # Bit-exact lossless store optimizations (env-gated for A/B):
         # direct_commit folds run_commit()'s RoPE + pool copy into the store
@@ -284,7 +293,7 @@ class StreamingGraphRunner:
                     _set_blocks(self.static_txt_steps[i])
                 if self.fused_kv:
                     self._write_txt_kv(self.static_txt_steps[i])
-                    _set_fused_ctx((self.attn_k, self.attn_v, self.img_off))
+                    _set_fused_ctx(self._fused_ctx)
                 # Approx mode: the last denoise pass already computes pre-rope
                 # img K/V for this chunk, so capture it into the stage buffers
                 # instead of paying for a separate run_store() pass.
@@ -334,6 +343,7 @@ class StreamingGraphRunner:
               f"(static bufs {static_gib:.2f} GiB, txt_len={self.txt_len}, "
               f"ref_tokens={self.ref_tokens}, mti={self.max_temporal_ids}, "
               f"approx_kvstore={int(use_approx)}, fused_kv={int(self.fused_kv)}, "
+              f"qkv_scatter={int(self.qkv_scatter)}, "
               f"direct_commit={int(self.direct_commit)}, skip_store_tail={int(self.skip_store_tail)})",
               flush=True)
 

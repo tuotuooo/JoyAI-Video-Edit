@@ -229,6 +229,87 @@ extern "C" __global__ void qk_norm_rope_128(
     *reinterpret_cast<Vec4*>(base + offset) = o;
 }
 
+// One warp per (q|k|v, batch, token, head): read the fused [B,L,3,H,128] QKV
+// GEMM output once and scatter Q/K/V straight into their contiguous planes.
+// Q and K keep the identical RMSNorm + interleaved RoPE arithmetic as
+// qk_norm_rope_128; V is a plain vectorized copy.  Removes both the in-place
+// QK pass and the subsequent K/V copy into the fused attention buffer.
+extern "C" __global__ void qk_norm_rope_v_scatter_128(
+    const unsigned short* __restrict__ qkv,
+    unsigned short* __restrict__ q_dst,
+    unsigned short* __restrict__ k_dst,
+    unsigned short* __restrict__ v_dst,
+    int batch, int seq, int heads,
+    int q_batch_stride, int q_tok_stride,
+    int k_batch_stride, int k_tok_stride,
+    int v_batch_stride, int v_tok_stride,
+    float eps,
+    const unsigned short* __restrict__ qw,
+    const unsigned short* __restrict__ kw,
+    const void* __restrict__ cos_ptr,
+    const void* __restrict__ sin_ptr,
+    int cs_fp32, int cs_row_stride, int cs_pair_stride)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int warps_per_block = blockDim.x >> 5;
+    const int gw = blockIdx.x * warps_per_block + warp;
+    const int per_tensor = batch * seq * heads;
+    if (gw >= 3 * per_tensor) return;
+
+    const int mode = gw / per_tensor;      // 0=q, 1=k, 2=v
+    const int local = gw - mode * per_tensor;
+    const int b = local / (seq * heads);
+    const int rem = local - b * seq * heads;
+    const int tok = rem / heads;
+    const int h = rem - tok * heads;
+
+    const long src_off = ((long)b * seq * 3L + (long)tok * 3L + (long)mode) * (long)heads * 128L
+                       + (long)h * 128L + lane * 4;
+    Vec4 vec = *reinterpret_cast<const Vec4*>(qkv + src_off);
+
+    unsigned short* dst = mode == 0 ? q_dst : (mode == 1 ? k_dst : v_dst);
+    const int dst_bstride = mode == 0 ? q_batch_stride : (mode == 1 ? k_batch_stride : v_batch_stride);
+    const int dst_tstride = mode == 0 ? q_tok_stride : (mode == 1 ? k_tok_stride : v_tok_stride);
+    const long dst_off = (long)b * dst_bstride + (long)tok * dst_tstride + (long)h * 128L + lane * 4;
+    if (mode == 2) {
+        *reinterpret_cast<Vec4*>(dst + dst_off) = vec;
+        return;
+    }
+
+    float e[4];
+    float ss = 0.0f;
+    e[0] = bf2f((unsigned short)(vec.a & 0xffffu));
+    e[1] = bf2f((unsigned short)(vec.a >> 16));
+    e[2] = bf2f((unsigned short)(vec.b & 0xffffu));
+    e[3] = bf2f((unsigned short)(vec.b >> 16));
+#pragma unroll
+    for (int i = 0; i < 4; ++i) ss += e[i] * e[i];
+    ss = warp_sum(ss);
+    const float rms_rcp = rsqrtf(ss * (1.0f / 128.0f) + eps);
+
+    const int dim0 = lane * 4;
+    const unsigned short* w = mode == 0 ? qw : kw;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        e[i] *= rms_rcp * bf2f(w[dim0 + i]);
+
+    float r[4];
+#pragma unroll
+    for (int i = 0; i < 4; i += 2) {
+        const int pair = (dim0 + i) >> 1;
+        const int cs_idx = tok * cs_row_stride + pair * cs_pair_stride;
+        const float c = load_cs(cos_ptr, cs_fp32, cs_idx);
+        const float s = load_cs(sin_ptr, cs_fp32, cs_idx);
+        r[i] = e[i] * c - e[i + 1] * s;
+        r[i + 1] = e[i] * s + e[i + 1] * c;
+    }
+    Vec4 o;
+    o.a = (unsigned int)f2bf(r[0]) | ((unsigned int)f2bf(r[1]) << 16);
+    o.b = (unsigned int)f2bf(r[2]) | ((unsigned int)f2bf(r[3]) << 16);
+    *reinterpret_cast<Vec4*>(dst + dst_off) = o;
+}
+
 // Pure interleaved RoPE (no RMSNorm) on [B, L, H, 128] bf16, out-of-place.
 extern "C" __global__ void rope_128(
     const unsigned short* __restrict__ x,
@@ -522,6 +603,70 @@ def fused_qk_norm_rope_bf16(
         _launch_raw(mod, "qk_norm_rope_128", (grid, 1, 1), (256, 1, 1), args)
     except Exception as exc:  # noqa: BLE001
         print(f"[compat] qk_norm_rope kernel launch failed: {exc!r}", flush=True)
+        return False
+    return True
+
+
+def fused_qk_norm_rope_v_scatter_bf16(
+    qkv: torch.Tensor,
+    q_dst: torch.Tensor,
+    k_dst: torch.Tensor,
+    v_dst: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    freqs_cis,
+    eps: float,
+) -> bool:
+    """Single-pass QKV split + QK RMSNorm/RoPE into contiguous destination planes.
+
+    ``qkv`` is the contiguous [B, L, 3, H, 128] output of img_attn_qkv.  The
+    destinations are contiguous [B, L, H, 128] views into static graph buffers
+    (or a graph-pool allocation).  Bit-identical to calling
+    rmsnorm_qk_bf16 + fused_qk_norm_rope_3d + two K/V copies.
+    """
+    mod = _module()
+    if mod is None:
+        return False
+    if qkv.dtype != torch.bfloat16 or not qkv.is_contiguous():
+        return False
+    if qkv.dim() != 5 or qkv.shape[2] != 3 or qkv.shape[4] != 128:
+        return False
+    B, L, _, H, D = qkv.shape
+    for t in (q_dst, k_dst, v_dst):
+        if t.dtype != torch.bfloat16 or t.shape != (B, L, H, D):
+            return False
+        if t.stride(-1) != 1 or t.stride(-2) != 128:
+            return False
+    if q_weight.dtype != torch.bfloat16 or k_weight.dtype != torch.bfloat16:
+        return False
+    if not (q_weight.is_contiguous() and k_weight.is_contiguous()):
+        return False
+    if q_weight.numel() != 128 or k_weight.numel() != 128:
+        return False
+    cos, sin = freqs_cis
+    ct = _rope_table_view(cos, L, D)
+    st = _rope_table_view(sin, L, D)
+    if ct is None or st is None:
+        return False
+    c_base, c_row, c_ps, c_fp32 = ct
+    s_base, s_row, s_ps, s_fp32 = st
+    if c_ps != s_ps or c_fp32 != s_fp32:
+        return False
+    grid = ((3 * B * L * H) + 7) // 8
+    args = [
+        qkv, q_dst, k_dst, v_dst,
+        int(B), int(L), int(H),
+        int(q_dst.stride(0)), int(q_dst.stride(1)),
+        int(k_dst.stride(0)), int(k_dst.stride(1)),
+        int(v_dst.stride(0)), int(v_dst.stride(1)),
+        float(eps), q_weight, k_weight,
+        _RawPtr(c_base), _RawPtr(s_base),
+        int(c_fp32), int(c_row), int(c_ps),
+    ]
+    try:
+        _launch_raw(mod, "qk_norm_rope_v_scatter_128", (grid, 1, 1), (256, 1, 1), args)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[compat] qk_norm_rope_v_scatter kernel launch failed: {exc!r}", flush=True)
         return False
     return True
 

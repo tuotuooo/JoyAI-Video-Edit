@@ -224,6 +224,25 @@ def fused_qk_norm_rope_3d(
     return _rope_rotate(qn, cos, sin), _rope_rotate(kn, cos, sin)
 
 
+def fused_qk_norm_rope_v_scatter(
+    qkv: torch.Tensor,
+    q_dst: torch.Tensor,
+    k_dst: torch.Tensor,
+    v_dst: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    k_norm_weight: torch.Tensor,
+    freqs_cis,
+    *,
+    eps: float = 1e-6,
+) -> bool:
+    """Bit-exact single-pass QKV split + QK RMSNorm/RoPE into fused KV planes."""
+    if _fk is not None and _fk.fused_qk_norm_rope_v_scatter_bf16(
+        qkv, q_dst, k_dst, v_dst, q_norm_weight, k_norm_weight, freqs_cis, eps
+    ):
+        return True
+    return False
+
+
 # --------------------------------------------------------------------------- #
 # Native FP8 linear (cuBLASLt via torch._scaled_mm)
 # --------------------------------------------------------------------------- #
@@ -326,6 +345,7 @@ def install() -> None:
     sfo.fused_qk_norm_rope_3d = fused_qk_norm_rope_3d
     sfo.rmsnorm_qk_bf16 = rmsnorm_qk_bf16
     sfo.fused_add_gate = fused_add_gate
+    sfo.fused_qk_norm_rope_v_scatter = fused_qk_norm_rope_v_scatter
 
     # module-level imports bypass sgl_fused_ops: patch every binding of apply_rotary_emb
     rope_mod.apply_rotary_emb = apply_rotary_emb

@@ -101,6 +101,8 @@ def main() -> None:
     rows.sort(reverse=True, key=lambda r: r[0])
     total = sum(r[0] for r in rows)
     print(f"[profile_ops] ops with self CUDA >= {args.min_ms} ms: {len(rows)} rows, sum {total:.1f} ms", flush=True)
+    for ms, key, count, dims in rows[: args.limit]:
+        print(f"{ms:8.2f} ms  n={count:<5d} {key[:110]}  dims={str(dims)[:130]}", flush=True)
     # Attribute GPU kernel time to the top-level CPU op (via "External id").
     trace_path = HERE / "profile_ops_trace.json"
     prof.export_chrome_trace(str(trace_path))

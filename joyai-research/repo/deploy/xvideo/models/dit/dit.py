@@ -367,21 +367,63 @@ class MMDoubleStreamBlock(nn.Module):
             eps=self.img_norm1.eps,
         )
         img_qkv = self._fp8_img_attn_qkv(img_modulated) if _fp8_on else self.img_attn_qkv(img_modulated)
-        _iv = img_qkv.view(img_qkv.shape[0], img_qkv.shape[1], 3, self.heads_num, -1)
-        img_q, img_k, img_v = _iv[:, :, 0], _iv[:, :, 1], _iv[:, :, 2]
-        if kv_cache_pre_rope:
-            img_k_for_cache = _sgl_fused.rmsnorm_qk_bf16(
-                img_k, self.img_attn_k_norm.weight, eps=self.img_attn_k_norm.eps
+        _fkctx = getattr(self, "_fused_kv_ctx", None)
+        # Bit-exact lossless fusion: when the fused attention K/V buffer is
+        # active on a denoise pass (no KV writer), split the QKV GEMM output
+        # and apply QK RMSNorm+RoPE + V copy in ONE kernel straight into the
+        # static [pool|img|txt] planes.  Removes the in-place QK pass and both
+        # K/V copies, with identical arithmetic and bf16 rounding.
+        _scatter_q = None
+        _scatter_ctx = None
+        if (
+            not _fp8_on
+            and kv_cache_pre_rope
+            and kv_cache_writer is None
+            and skip_text_stream
+            and _fkctx is not None
+            and len(_fkctx) == 4
+            and _fkctx[3]
+            and getattr(_sgl_fused, "fused_qk_norm_rope_v_scatter", None) is not None
+        ):
+            _attn_k, _attn_v, _img_off, _ = _fkctx
+            _seq = img_qkv.shape[1]
+            _kb = _attn_k[layer_idx]
+            _vb = _attn_v[layer_idx]
+            _q_dst = torch.empty(
+                (img_qkv.shape[0], _seq, self.heads_num, img_qkv.shape[-1]),
+                device=img_qkv.device, dtype=img_qkv.dtype,
             )
-        img_q, img_k = _sgl_fused.fused_qk_norm_rope_3d(
-            img_q, img_k,
-            q_norm_weight=self.img_attn_q_norm.weight,
-            k_norm_weight=self.img_attn_k_norm.weight,
-            freqs_cis=vis_freqs_cis,
-            eps=self.img_attn_q_norm.eps,
-        )
-        if not kv_cache_pre_rope:
-            img_k_for_cache = img_k
+            if _sgl_fused.fused_qk_norm_rope_v_scatter(
+                img_qkv, _q_dst,
+                _kb[:, _img_off:_img_off + _seq],
+                _vb[:, _img_off:_img_off + _seq],
+                self.img_attn_q_norm.weight,
+                self.img_attn_k_norm.weight,
+                vis_freqs_cis,
+                eps=self.img_attn_q_norm.eps,
+            ):
+                _scatter_q = _q_dst
+                _scatter_ctx = (_kb, _vb, _img_off)
+
+        if _scatter_q is None:
+            _iv = img_qkv.view(img_qkv.shape[0], img_qkv.shape[1], 3, self.heads_num, -1)
+            img_q, img_k, img_v = _iv[:, :, 0], _iv[:, :, 1], _iv[:, :, 2]
+            if kv_cache_pre_rope:
+                img_k_for_cache = _sgl_fused.rmsnorm_qk_bf16(
+                    img_k, self.img_attn_k_norm.weight, eps=self.img_attn_k_norm.eps
+                )
+            img_q, img_k = _sgl_fused.fused_qk_norm_rope_3d(
+                img_q, img_k,
+                q_norm_weight=self.img_attn_q_norm.weight,
+                k_norm_weight=self.img_attn_k_norm.weight,
+                freqs_cis=vis_freqs_cis,
+                eps=self.img_attn_q_norm.eps,
+            )
+            if not kv_cache_pre_rope:
+                img_k_for_cache = img_k
+        else:
+            img_q = _scatter_q
+            img_k = img_v = img_k_for_cache = None
 
         if not skip_text_stream:
             txt_modulated = _sgl_fused.fused_layernorm_modulate(
@@ -403,14 +445,19 @@ class MMDoubleStreamBlock(nn.Module):
                 _cap.append((txt_k.detach().clone(), txt_v.detach().clone()))
 
         _full_kv = False
-        _fkctx = getattr(self, "_fused_kv_ctx", None)
-        if skip_text_stream and _fkctx is not None:
+        if skip_text_stream and _scatter_q is not None:
+            # Q/K/V were written directly into the fused buffer by the scatter
+            # kernel above; no extra copy is needed.
+            q = _scatter_q
+            k, v, _ = _scatter_ctx
+            _full_kv = True
+        elif skip_text_stream and _fkctx is not None:
             # Fused KV buffer (compat layer, env-gated): the cached pool, the
             # static txt K/V and the current img K/V share one persistent
             # [1, L, H, D] buffer per layer laid out as [pool | img | txt] (same
             # key order as the old cat chain); only the img zone is written
             # here, which removes the two per-layer torch.cat copies of K and V.
-            _attn_k, _attn_v, _img_off = _fkctx
+            _attn_k, _attn_v, _img_off = _fkctx[:3]
             _kb = _attn_k[layer_idx]
             _vb = _attn_v[layer_idx]
             _kb[:, _img_off:_img_off + img_k.shape[1]].copy_(img_k)
