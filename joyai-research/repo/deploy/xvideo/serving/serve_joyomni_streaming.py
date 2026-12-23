@@ -1910,8 +1910,10 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                                 gate_state["settle_asz"] = None
                                 return _body_reason
                         if _center is not None:
-                            if os.environ.get("JOYOMNI_LOCAL_COMP", "0") == "1":
-                                session.face_prior = _center
+                            # Always track the detected face for bounded facial
+                            # sharpness, not just when the (off-by-default) local
+                            # composite is enabled.
+                            session.face_prior = _center
                             _cx, _cy, _csz = _center
 
                             if _nf < 2 and abs(_cx - 0.5) > float(args.face_gate_center_margin):

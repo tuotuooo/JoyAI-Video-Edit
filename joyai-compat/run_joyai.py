@@ -135,6 +135,15 @@ ENV = {
     "JOYOMNI_POST_TILE_BLOCKS": "12",
     "JOYOMNI_POST_CAS": "0",
     "JOYOMNI_POST_CAS_K": "6",
+    # Halation-free bounded unsharp mask on the final 2x enlarged pixels:
+    # gentle global contrast (0.35, clamped to +/-2/255) plus extra facial
+    # detail inside the detected face ROI (0.9, clamped to +/-4/255). Unlike
+    # the rejected unbounded USM/CAS, overshoot white/black halos are
+    # impossible; no DiT/VAE recompute and no identity change.
+    "JOYOMNI_BOUNDED_SHARP": "0.35",
+    "JOYOMNI_BOUNDED_CAP": "2.0",
+    "JOYOMNI_FACE_SHARP": "0.9",
+    "JOYOMNI_FACE_CAP": "4.0",
     # Local composite OFF: soft head/torso masks let the original glasses/face
     # bleed through the generated character (visible double-image ghosting).
     # Full-frame DiT output avoids any paste seam or double exposure.

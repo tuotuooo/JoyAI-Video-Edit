@@ -2451,6 +2451,64 @@ class JoyOmniV2VStreamingSession:
         return (comp.clamp_(0, 1).mul_(255.0).add_(0.5)).to(torch.uint8).contiguous()
 
     @torch.no_grad()
+    def _apply_bounded_sharpness(
+        self,
+        frames_chw: torch.Tensor,
+        *,
+        face_prior: tuple[float, float, float] | None = None,
+    ) -> torch.Tensor:
+        """Halation-free bounded unsharp mask, with extra strength on the face.
+
+        Earlier global USM/CAS produced white halo outlines because the sharpened
+        value was unbounded. Here every enhanced pixel is clamped to x +/- cap
+        (2/255 globally, 4/255 inside the detected face ROI), so overshoot
+        halos are mathematically impossible while eyebrows, eyelashes, glasses
+        rims and lip contours gain real local contrast. Runs on the final 2x
+        enlarged uint8 frames; zero DiT/VAE/KV work and no identity change.
+        """
+        g_gain = float(os.environ.get("JOYOMNI_BOUNDED_SHARP", "0.35") or 0)
+        f_gain = float(os.environ.get("JOYOMNI_FACE_SHARP", "0.9") or 0)
+        if g_gain <= 0 and f_gain <= 0:
+            return frames_chw
+        dev = self.postprocess_device
+        x = frames_chw.to(device=dev, dtype=torch.float32).div_(255.0)
+        c = x.shape[1]
+        k = torch.tensor(
+            [[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]],
+            device=dev, dtype=torch.float32,
+        ).view(1, 1, 3, 3) / 16.0
+        blur = torch.nn.functional.conv2d(x, k.repeat(c, 1, 1, 1), padding=1, groups=c)
+        delta = x - blur
+        g_cap = float(os.environ.get("JOYOMNI_BOUNDED_CAP", "2.0") or 2.0) / 255.0
+        y = (x + g_gain * delta).clamp(x - g_cap, x + g_cap)
+        if f_gain > 0 and face_prior is not None:
+            h, w = x.shape[2], x.shape[3]
+            cx, cy, csz = [float(v) for v in face_prior]
+            aspect = w / float(h)
+            x0 = max(0, int((cx - 1.25 * csz / aspect) * w))
+            x1 = min(w, int((cx + 1.25 * csz / aspect) * w))
+            y0 = max(0, int((cy - 0.95 * csz) * h))
+            y1 = min(h, int((cy + 1.15 * csz) * h))
+            if x1 > x0 and y1 > y0:
+                f_cap = float(os.environ.get("JOYOMNI_FACE_CAP", "4.0") or 4.0) / 255.0
+                yf = (x + f_gain * delta).clamp(x - f_cap, x + f_cap)
+                yy, xx = torch.meshgrid(
+                    torch.arange(y0, y1, device=dev, dtype=torch.float32),
+                    torch.arange(x0, x1, device=dev, dtype=torch.float32),
+                    indexing="ij",
+                )
+                rx = max(1.0, (x1 - x0) * 0.5)
+                ry = max(1.0, (y1 - y0) * 0.5)
+                d = ((xx - (x0 + x1) * 0.5) / rx) ** 2 + ((yy - (y0 + y1) * 0.5) / ry) ** 2
+                mask = (1.0 - d).clamp_(0, 1).mul_(2.0).clamp_(0, 1).view(1, 1, y1 - y0, x1 - x0)
+                y = y.clone()
+                y[:, :, y0:y1, x0:x1] = y[:, :, y0:y1, x0:x1] * (1.0 - mask) + yf[:, :, y0:y1, x0:x1] * mask
+                del yf, mask, yy, xx, d
+        out = (y.mul_(255.0).add_(0.5)).clamp_(0, 255).to(torch.uint8).contiguous()
+        del x, blur, delta, y
+        return out
+
+    @torch.no_grad()
     def _pack_decoded_pixels(
         self,
         decoded_pixels: torch.Tensor,
@@ -2594,6 +2652,11 @@ class JoyOmniV2VStreamingSession:
             frames_chw = self._local_composite_pixels(
                 frames_chw, decoded_pixels, source_frames, face_prior=face_prior
             )
+
+        # Static-only extreme fidelity already has its own halo-free detail
+        # path (fp32 bicubic + clamped detail + q98); leave it untouched.
+        if not static_hifi and os.environ.get("JOYOMNI_BOUNDED_SHARP", "0.35") != "0":
+            frames_chw = self._apply_bounded_sharpness(frames_chw, face_prior=face_prior)
 
         if self.runtime.lossless_output or self.settings.output_codec == "h264":
             return list(frames_chw.permute(0, 2, 3, 1).cpu().numpy())

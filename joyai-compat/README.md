@@ -510,6 +510,10 @@ JOYOMNI_STATIC_TEXT_MODE=zero JOYOMNI_KVSTORE_APPROX=1 JOYOMNI_KVSTORE_APPROX_1S
 | `JOYOMNI_POST_TILE_BLOCKS` | 12 | 分块数（长宽各切 N 块，双线性羽化避免块边界） |
 | `JOYOMNI_POST_CAS` | 0 | 局部对比度自适应门控（0=关；可选 1 与 `TILE_HI=3.2` 配合） |
 | `JOYOMNI_POST_CAS_K` | 6 | CAS 门控半响应阈值（以 0–255 灰度动态范围计，越小越激进） |
+| `JOYOMNI_BOUNDED_SHARP` | 0.35 | 动态帧全局限幅 USM 增益，增强结果严格 clamp 到原像素 ±`JOYOMNI_BOUNDED_CAP`/255（默认 ±2），无白边光晕；0=关闭；静态高分路径不走此链 |
+| `JOYOMNI_BOUNDED_CAP` | 2.0 | 全局限幅 USM 单像素过冲上限（0–255 标度） |
+| `JOYOMNI_FACE_SHARP` | 0.9 | YuNet 检测到的人脸 ROI 限幅 USM 增益，过冲上限 `JOYOMNI_FACE_CAP`（默认 ±4/255），专治五官/眉眼/眼镜/嘴唇发糊；0=关闭 |
+| `JOYOMNI_FACE_CAP` | 4.0 | 人脸 ROI 限幅 USM 单像素过冲上限（0–255 标度） |
 | `JOYOMNI_LOCAL_COMP` | 0 | 局部角色替换（默认 **0=关**，全帧 DiT 输出；设 1 开启 ROI 局部合成）。2026-12-23 真实 UI A/B 发现软掩膜在头发/眼镜/脸颊边缘未盖实，原人物五官会透过生成角色形成**虚影**，故全输出模式默认关闭 |
 | `JOYOMNI_LOCAL_COMP_USM` / `_USM2` | 0 / 0 | 仅作用于人物区的前景 USM 百分比（开启 `LOCAL_COMP=1` 时可设 110 / 35） |
 | `JOYOMNI_LOCAL_COMP_DIFF_LO` / `_HI` | 0.03 / 0.11 | 输入与输出差异转掩膜的归一化阈值区间（[0,1] 空间） |
@@ -692,3 +696,21 @@ Live 实测（624×360 / 2 步 / 全 bf16 → 1248×720）：静态 24.77 fps（
   这里通过兼容层解决算子、argparse 严格 `%`、uvloop、`torch.compile` 不可用。
 - 最小可运行权重约 50 GB（DiT 32.5 GB + VAE 1.5 GB + MiMo-VL 约 15 GB）；Qwen prompt-enhancement 权重可省略。
 - 远端备份仓库：`origin` 指向本机裸仓库 `../backup-joyai.git`；本地 git 历史可直接回滚到任意提交。
+
+## 2026-12-23 导入视频面部细节 A/B 结论
+
+用用户真实录制会话（`recordings/1798015677_...`：624×360 上行 + 海报参考图 + `source=file` 离线录制）
+重放同一输入帧做对照，面部区域梯度能量（越高越清晰）与结论：
+
+| 方案 | 面部梯度 | 判定 |
+|---|---|---|
+| 基线（624×360 / 2 步 / fp16 2× bicubic） | 1.97 | 当前输出，五官偏软 |
+| 4 步（同分辨率） | 1.47–1.97（不同帧） | 视觉几乎无差异，不值得 2× 离线耗时 |
+| 816×456 生成（2× → 1632×912） | 1.91 | 眼镜消失、额头发白、身份漂移（超出训练分布），**否决** |
+| 参考图头肩裁剪 | 1.65 | 身份更接近但细节更糊，**否决** |
+| 静态同款 clamped detail 0.35 / face 0.70 | 1.81 | 3×3 min/max clamp 过强，增益被吃掉，**否决** |
+| **限幅 USM（全局 0.35/±2 + 人脸 ROI 0.9/±4）** | **2.26（+15%）** | 眉眼、眼镜框、鼻翼、唇线明显更清晰且无白边，**采用** |
+
+`JOYOMNI_BOUNDED_SHARP=0` 可一键回到增强前。文件导入会话（`source=file`）不向 WebSocket 发送预览帧，
+而是把 numpy 帧写入 `recordings/<rec>/output_0000.mp4`（crf8 近无损）供 `/download_last` 下载；
+`quality_steps_probe.py` 可直接重放录制输入并导出实际下载帧用于 A/B。
