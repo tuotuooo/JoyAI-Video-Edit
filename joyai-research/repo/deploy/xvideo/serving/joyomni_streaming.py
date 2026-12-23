@@ -38,6 +38,10 @@ DEFAULT_REFERENCE_IMG_IV2V_BASESIZE = 768
 # continues from the identical pool/temporal positions with zero drift.
 FRAME_CACHE_ENV = "JOYOMNI_FRAME_CACHE"
 FRAME_CACHE_TOL_ENV = "JOYOMNI_FRAME_CACHE_TOL"
+STATIC_HIFI_ENV = "JOYOMNI_STATIC_HIFI"
+# Sentinel enqueued on the postprocess queue to upgrade a confirmed static
+# anchor's cached JPEGs with the halo-free, zero-extra-compute hifi chain.
+_STATIC_HIFI_TOKEN = object()
 
 try:
     import static_text as _static_text_mod
@@ -600,6 +604,19 @@ class JoyOmniV2VStreamingSession:
         self.frame_cache_tol = max(0.0, float(os.environ.get(FRAME_CACHE_TOL_ENV, "0") or 0))
         # Atomically swapped tuple: (frame digests, cached JPEGs, profile, gray sig|None)
         self._frame_cache_state: tuple[tuple[bytes, ...], list[bytes], dict[str, Any], Any] | None = None
+        # Pseudo-latent used by the last canonical decode (for static refinement).
+        self._last_decode_pseudo_latent: torch.Tensor | None = None
+        self._last_decode_pseudo_chunk: int = -1
+        # Progressive static-only fidelity upgrade (runs only after a cache hit
+        # confirms the scene is static; re-packs the saved canonical decoded
+        # pixels with zero extra DiT/VAE compute and never mutates KV state).
+        self.static_hifi_enabled = os.environ.get(STATIC_HIFI_ENV, "1").strip().lower() in {
+            "1", "true", "yes", "on"
+        }
+        self._static_anchor: tuple[tuple[bytes, ...], torch.Tensor, Any, int, dict[str, Any], Any] | None = None
+        self._static_upgrade_queued = False
+        self._static_upgrade_digest: tuple[bytes, ...] | None = None
+        self._static_upgraded_digest: tuple[bytes, ...] | None = None
 
         self.target_dtype = PRECISION_TO_TYPE[self.cfg.dit_precision]
         self.vae_dtype = PRECISION_TO_TYPE[self.cfg.vae_precision]
@@ -785,6 +802,17 @@ class JoyOmniV2VStreamingSession:
         # the output pump drains this cached result.
         self._inc_debug_counter("submitted_chunks")
         self._inc_debug_counter("frame_cache_hits")
+        if (
+            self.static_hifi_enabled
+            and self._postprocess_queue is not None
+            and not self._static_upgrade_queued
+            and self._static_upgraded_digest != cur_digests
+            and self._static_anchor is not None
+            and self._static_anchor[0] == cur_digests
+        ):
+            self._static_upgrade_queued = True
+            self._static_upgrade_digest = cur_digests
+            self._queue_put(self._postprocess_queue, _STATIC_HIFI_TOKEN)
         return True
 
     @torch.no_grad()
@@ -1960,6 +1988,42 @@ class JoyOmniV2VStreamingSession:
                 self._set_worker_error(exc)
                 return
 
+    def _do_static_hifi_upgrade(self) -> None:
+        """Re-pack a confirmed static anchor's canonical decoded pixels at max fidelity.
+
+        No DiT/VAE/KV work, no change to chunk_idx, pool, RoPE or generator:
+        only the cached JPEG bytes are replaced atomically, so future cache hits
+        (and the next motion chunk) are unaffected in state.
+        """
+        self._static_upgrade_queued = False
+        anchor = self._static_anchor
+        state = self._frame_cache_state
+        if anchor is None or state is None or state[0] != anchor[0]:
+            return
+        if self._static_upgrade_digest is not None and self._static_upgrade_digest != anchor[0]:
+            return
+        digests, pixels, ready_event, chunk_idx, base_profile, gray = anchor
+        _pp_stream_ctx = (
+            torch.cuda.stream(self._post_stream)
+            if self._post_stream is not None else nullcontext()
+        )
+        with _pp_stream_ctx:
+            _consume_on_current_stream(ready_event, pixels)
+            packed = self._pack_decoded_pixels(
+                pixels, profile=None, chunk_idx=chunk_idx, static_hifi=True
+            )
+        if not packed or self._frame_cache_state is None or self._frame_cache_state[0] != digests:
+            return
+        profile = dict(base_profile)
+        profile["static_hifi"] = 1
+        profile["static_detail"] = float(os.environ.get("JOYOMNI_STATIC_DETAIL", "0.25") or 0)
+        profile["static_jpeg_q"] = int(os.environ.get("JOYOMNI_STATIC_JPEG_Q", "98") or 98)
+        self._frame_cache_state = (digests, list(packed), profile, gray)
+        self._static_upgraded_digest = digests
+        print(f"#####[STATIC-HIFI] upgraded static anchor jpegs={len(packed)} "
+              f"q={profile['static_jpeg_q']} detail={profile['static_detail']} "
+              f"avg_kb={sum(len(j) for j in packed) // max(1, len(packed)) // 1024}", flush=True)
+
     def _postprocess_worker(self) -> None:
         assert self._postprocess_queue is not None
         assert self._result_queue is not None
@@ -1970,6 +2034,14 @@ class JoyOmniV2VStreamingSession:
             if decoded is None:
                 self._set_debug_state("postprocess", "stop")
                 return
+            if decoded is _STATIC_HIFI_TOKEN:
+                try:
+                    self._do_static_hifi_upgrade()
+                except BaseException as exc:  # noqa: BLE001
+                    self._set_debug_state("postprocess", "static_hifi_error")
+                    self._set_worker_error(exc)
+                    return
+                continue
             self._record_queue_wait(decoded.job.profile, "q_wait_postprocess_s", _q_started)
             try:
                 self._set_debug_state("postprocess", "pack_frames", decoded.job.chunk_idx)
@@ -1977,6 +2049,8 @@ class JoyOmniV2VStreamingSession:
                     torch.cuda.stream(self._post_stream)
                     if self._post_stream is not None else nullcontext()
                 )
+                _anchor_pixels = None
+                _anchor_ready = None
                 with _pp_stream_ctx:
                     _consume_on_current_stream(decoded.ready_event, decoded.decoded_pixels)
                     packed = self._pack_decoded_pixels(
@@ -1986,6 +2060,9 @@ class JoyOmniV2VStreamingSession:
                         source_frames=decoded.job.source_frames,
                         face_prior=decoded.job.face_prior,
                     )
+                    if self.static_hifi_enabled and self.frame_cache_enabled:
+                        _anchor_pixels = decoded.decoded_pixels.detach().clone()
+                        _anchor_ready = _record_ready_event()
 
                 n_out = len(packed)
                 self._finish_chunk_profile(
@@ -1998,13 +2075,26 @@ class JoyOmniV2VStreamingSession:
                     n_out,
                 )
                 if self.frame_cache_enabled and packed:
-                    self._frame_cache_state = (
-                        self._frame_cache_digest(decoded.job.source_frames),
-                        list(packed),
-                        dict(decoded.job.profile),
+                    _digests = self._frame_cache_digest(decoded.job.source_frames)
+                    _gray = (
                         self._frame_cache_gray(decoded.job.source_frames)
-                        if self.frame_cache_tol > 0 else None,
+                        if self.frame_cache_tol > 0 else None
                     )
+                    self._frame_cache_state = (
+                        _digests, list(packed), dict(decoded.job.profile), _gray
+                    )
+                    if self.static_hifi_enabled and _anchor_pixels is not None:
+                        # Keep the canonical decoded pixels so a confirmed static
+                        # scene can be re-packed at maximum fidelity with zero
+                        # extra DiT/VAE work (bit-identical character/latents).
+                        self._static_anchor = (
+                            _digests,
+                            _anchor_pixels,
+                            _anchor_ready,
+                            decoded.job.chunk_idx,
+                            dict(decoded.job.profile),
+                            _gray,
+                        )
                 self._set_debug_state("postprocess", "put_result_queue", decoded.job.chunk_idx)
                 self._queue_put(self._result_queue,
                     StreamingChunkResult(
@@ -2124,6 +2214,7 @@ class JoyOmniV2VStreamingSession:
         *,
         profile: dict[str, Any] | None = None,
         chunk_idx: int | None = None,
+        reuse_pseudo_latent: torch.Tensor | None = None,
     ) -> torch.Tensor:
         chunk_idx = self.chunk_idx if chunk_idx is None else chunk_idx
         decode_vae = self.decode_vae
@@ -2136,8 +2227,16 @@ class JoyOmniV2VStreamingSession:
         chunk_lat_flat = chunk_lat_flat.to(vae_device)
 
         if chunk_idx > 0:
-            self._set_debug_state("vae-decode", "wait_pseudo_latent", chunk_idx)
-            pseudo_latent = self._wait_decode_pseudo_latent(chunk_idx, vae_device)
+            if reuse_pseudo_latent is not None:
+                pseudo_latent = reuse_pseudo_latent.to(device=vae_device, dtype=self.target_dtype)
+            else:
+                self._set_debug_state("vae-decode", "wait_pseudo_latent", chunk_idx)
+                pseudo_latent = self._wait_decode_pseudo_latent(chunk_idx, vae_device)
+                # Keep a detached copy for static refinement of this same chunk:
+                # _wait_decode_pseudo_latent is single-consumer, while refinement
+                # re-decodes the same chunk's latent after the canonical decode.
+                self._last_decode_pseudo_latent = pseudo_latent.detach().clone()
+                self._last_decode_pseudo_chunk = int(chunk_idx)
             self._set_debug_state("vae-decode", "cat_pseudo_latent", chunk_idx)
             decode_input = torch.cat([pseudo_latent, chunk_lat_flat], dim=2)
             del pseudo_latent
@@ -2360,6 +2459,7 @@ class JoyOmniV2VStreamingSession:
         chunk_idx: int,
         source_frames: list[Image.Image] | None = None,
         face_prior: tuple[float, float, float] | None = None,
+        static_hifi: bool = False,
     ) -> list[bytes]:
         post_device = self.postprocess_device
         # env-gated local character composite (default off): keep the sharp
@@ -2373,7 +2473,37 @@ class JoyOmniV2VStreamingSession:
         _post_usm = 0.0 if _local_comp else float(os.environ.get("JOYOMNI_POST_USM", "0") or 0)
         _post_usm2 = 0.0 if _local_comp else float(os.environ.get("JOYOMNI_POST_USM2", "0") or 0)
         frames_chw = None
-        if _post_scale > 1 or _post_usm > 0 or _post_usm2 > 0:
+        if static_hifi and _post_scale > 1:
+            # Static-only highest-fidelity path (zero extra DiT/VAE compute):
+            # fp32 bicubic enlargement (no fp16 rounding) + halo-free clamped
+            # local-detail enhancement.  Clamping to the 3x3 local min/max makes
+            # white/black overshoot halos mathematically impossible while
+            # sharpening eyes, lips and embroidery; the local-range gate keeps
+            # smooth skin untouched.  Dynamic chunks never take this path.
+            _pc = torch.nn.functional
+            _x = decoded_pixels.to(device=post_device, dtype=torch.float32)
+            _x = (_x * 0.5 + 0.5).clamp_(0, 1)
+            if _x.dim() == 5:
+                _x = _x[0]
+            _x = _x.permute(1, 0, 2, 3).contiguous()  # (T,C,H,W)
+            _x = _pc.interpolate(_x, scale_factor=_post_scale, mode="bicubic", align_corners=False)
+            _detail = float(os.environ.get("JOYOMNI_STATIC_DETAIL", "0.25") or 0)
+            if _detail > 0:
+                _c = _x.shape[1]
+                _k = torch.tensor(
+                    [[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]],
+                    device=_x.device, dtype=torch.float32,
+                ).view(1, 1, 3, 3) / 16.0
+                _blur = _pc.conv2d(_x, _k.repeat(_c, 1, 1, 1), padding=1, groups=_c)
+                _mx = -_pc.max_pool2d(-_x, 3, 1, 1)
+                _mn = _pc.max_pool2d(_x, 3, 1, 1)
+                _rng = (_mx - _mn) * 255.0
+                _gate = _rng / (_rng + 8.0)
+                _x = (_x + _detail * _gate * (_x - _blur)).clamp(_mn, _mx)
+                del _blur, _mx, _mn, _rng, _gate, _k
+            frames_chw = (_x.mul_(255.0).add_(0.5)).to(torch.uint8).contiguous()
+            del _x
+        elif _post_scale > 1 or _post_usm > 0 or _post_usm2 > 0:
             # Fast fp16 chain directly on the decoded tensor: avoids the old
             # u8 -> fp32 round-trip and CHW/NHWC transposes (~2-3x cheaper).
             _pc = torch.nn.functional
@@ -2467,6 +2597,31 @@ class JoyOmniV2VStreamingSession:
 
         if self.runtime.lossless_output or self.settings.output_codec == "h264":
             return list(frames_chw.permute(0, 2, 3, 1).cpu().numpy())
+
+        if static_hifi and os.environ.get("JOYOMNI_STATIC_JPEG_444", "0") == "1":
+            # Optional 4:4:4 static encoding. Default OFF: on this model's
+            # output 4:4:4 preserves chroma ringing around high-contrast edges
+            # that 4:2:0's chroma low-pass naturally suppresses.
+            import io as _io
+
+            q = max(1, min(100, int(os.environ.get("JOYOMNI_STATIC_JPEG_Q", "98") or 98)))
+            started = time.perf_counter()
+            arr = frames_chw.permute(0, 2, 3, 1).cpu().numpy()
+            jpegs = []
+            for t in range(arr.shape[0]):
+                buf = _io.BytesIO()
+                Image.fromarray(arr[t], "RGB").save(
+                    buf, format="JPEG", quality=q, subsampling=0, optimize=True
+                )
+                jpegs.append(buf.getvalue())
+            if profile is not None:
+                profile["jpeg_encode_s"] = float(profile.get("jpeg_encode_s", 0.0)) + (
+                    time.perf_counter() - started
+                )
+            return jpegs
+        if static_hifi:
+            q_override = max(1, min(100, int(os.environ.get("JOYOMNI_STATIC_JPEG_Q", "98") or 98)))
+            quality = q_override
 
         quality = max(1, min(100, int(self.runtime.output_quality)))
         global _NVJPEG_OK

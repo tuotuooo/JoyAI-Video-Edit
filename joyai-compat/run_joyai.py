@@ -103,6 +103,15 @@ ENV = {
     # chunks always take the full compute path.
     "JOYOMNI_FRAME_CACHE": "1",
     "JOYOMNI_FRAME_CACHE_TOL": "0.6",
+    # Static-only extreme fidelity: once a cache hit confirms the scene is
+    # static, re-pack the canonical decoded pixels (zero extra DiT/VAE/KV work)
+    # with fp32 2x bicubic + halo-free clamped local detail + q98 JPEG.
+    # Multi-sample averaging / 4:4:4 chroma / higher native resolution were
+    # A/B-rejected (mode blur, chroma ringing, character identity drift).
+    "JOYOMNI_STATIC_HIFI": "1",
+    "JOYOMNI_STATIC_DETAIL": "0.25",
+    "JOYOMNI_STATIC_JPEG_Q": "98",
+    "JOYOMNI_STATIC_JPEG_444": "0",
     # browser uplink JPEG quality tier ("高"/auto-high was 0.6)
     "JOYOMNI_UI_UPLINK_QUALITY": "0.95",
     # browser downlink quality tiers: UI Q_TIERS=[20,40,60] capped even "auto"
@@ -267,7 +276,12 @@ def main() -> None:
         if os.environ.get("JOYOMNI_LOCAL_COMP", "0") == "1"
         else "2x bicubic, unsharp/CAS/local-comp OFF"
     )
-    print(f"[compat] quality preset: first-capture static text KV + 2-step + exact KV store + FULL BF16, 624x360 @24fps ({_post_desc}, output 1248x720, MJPEG q95 both ways, VAE fp16)")
+    _static_desc = (
+        "; static-only halo-free detail + q98"
+        if os.environ.get("JOYOMNI_STATIC_HIFI", "1") == "1"
+        else ""
+    )
+    print(f"[compat] quality preset: first-capture static text KV + 2-step + exact KV store + FULL BF16, 624x360 @24fps ({_post_desc}, output 1248x720, MJPEG q95 both ways, VAE fp16{_static_desc})")
     print(f"[compat] launch: {ENTRY} {' '.join(args)}")
     runpy.run_path(str(ENTRY), run_name="__main__")
 

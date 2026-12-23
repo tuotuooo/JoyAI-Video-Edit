@@ -621,6 +621,35 @@ store 末层跳过无用尾段（`JOYOMNI_SKIP_STORE_TAIL=1`）。画质逐位�
 在静止基础上缓存复用又消除了逐 chunk 新噪声造成的轻微抖动。回退：`JOYOMNI_FRAME_CACHE=0`
 或 `JOYOMNI_PROFILE=recompute`；严格逐字节档：`JOYOMNI_FRAME_CACHE_TOL=0` / `JOYOMNI_PROFILE=exact`。
 
+## 静态视频极致画质（第 46 轮）
+
+退而求其次：动态帧继续保持 624×360 全 bf16 全输出画质不变，把帧缓存省下的算力/延迟
+用于**仅在确认静态后**把静态画面推到无损上限。
+
+- **渐进式升级，零额外模型计算**：缓存命中即确认场景静止后，向 postprocess 队列投递一次升级令牌，
+  用同一个真实 chunk 保存的 `decoded_pixels`（fp32 解码张量克隆）重新打包静态 JPEG，并原子替换
+  `_frame_cache_state`。不重跑 DiT/VAE，不改 `chunk_idx`、KV pool、RoPE 位置与 generator；
+  一旦恢复运动立刻走原路径，动态画质逐字节不变。
+- **静态专属无光晕细节增强**：fp32 2× bicubic（消除 fp16 放大舍入）+
+  限幅局部细节增强 `clip(x + 0.25 · gate · (x − blur3×3), min3×3(x), max3×3(x))`，
+  `gate = range/(range+8)`。输出被严格钳在 3×3 局部极值内，**数学上不可能产生白边/光晕**，
+  平滑皮肤不动，只强化眉眼、唇线与衣纹；静态 JPEG 提到 q98（仍 4:2:0），避免 4:4:4 的色度振铃。
+- 开关：`JOYOMNI_STATIC_HIFI=1`（默认开）、`JOYOMNI_STATIC_DETAIL=0.25`、
+  `JOYOMNI_STATIC_JPEG_Q=98`、`JOYOMNI_STATIC_JPEG_444=0`；回退 `JOYOMNI_STATIC_HIFI=0`。
+
+### 同潜变量 A/B（排除随机采样差异，见 `static_fidelity_ab.png` / `static_hifi_samelatent.png`）
+
+| 静态方案 | 结论 |
+|---|---|
+| **fp32 bicubic + 限幅细节 + q98（采纳）** | 眉眼/帽沿/唇线更清晰，无光晕、无色斑；MAD≈4.4/255（主要来自真实细节增益），平均 JPEG 145 KB |
+| q100 4:4:4 | 反而放大模型自身的色度过冲，高对比边缘出现明显绿/紫边（见 `static_quality_ab.png`），弃用 |
+| 多噪声潜变量平均（N=2/4/8） | 不同噪声对应不同生成模式（N=1 vs N=2 仅 22–24 dB），平均后五官发虚、眼睛糊（见 `static_samples_zoom.png`），弃用 |
+| 原生 1248×720 生成 | 超出训练/参考分布，角色替换失效（变成源图蓝旗西装，见 `static_res_ab.png`），弃用 |
+| Lanczos3/4 放大 | 边缘能量反而低于当前 bicubic-fp16（lap 28.5/27.9 vs 34.8），无收益 |
+
+Live 实测（624×360 / 2 步 / 全 bf16 → 1248×720）：静态 24.77 fps（上行 24 fps 封顶，
+`[STATIC-HIFI]` 每次静止仅升级 1 次），动态 8.63 fps，与关闭时 8.67 fps 持平，零动态损失。
+
 ## 已知限制与权衡
 
 - 默认档为**全输出画质档**（624×360 / 2 步 / 全 bf16 / 精确 store / first 静态文本 / VAE fp16，
