@@ -14,12 +14,14 @@
    （`zero` 模式只用 prompt embedding 做零阶缓存，编辑指令会失效，已弃用）。
 6. **精确 KV store**（`JOYOMNI_KVSTORE_APPROX=0`）：2 步去噪后再跑一次 img-only store 前向写入 clean K/V。
    近似 store（复用最后一步去噪的 K/V）在 2 步下最后一步输入噪声仍很大（sigma≈0.84），画质明显变差，默认关闭。
-7. **帧率+画质工作点（最新默认，≥25 fps）**：360×192 + 2 步 + 精确 store + first 静态文本（live 实测 26.4 fps，
-   输出端 2x 放大 → 720×384），外加“清晰度增强包”：下行/上行强制 MJPEG（避开浏览器默认的 H.264 crf20，比 JPEG q92 低约 8 dB）、
-   JPEG 输出质量 60→92、浏览器上行 JPEG 质量 0.6→0.92、VAE 由 bf16 改 fp16（同速、解码误差对 fp32 从 59.4→68.4 dB）、
-   输出端 fp16 快速链：2x 双三次放大 + 两级 USM（3x3 细粒度 70% + 5x5 中半径 35%）。
-   在 336×192 原始帧上离线对比，锐度 lap_var 3.4（旧单级 45%）→ 5.9–6.6（两级），且 fp16 链比旧 u8/fp32 往返更省时，
-   因而分辨率还能从 336×192 提到 360×192 而帧率仍 ≥25。更清晰/更快的档位见“使用”。
+7. **全输出画质工作点（最新默认，2026-12-23 起）**：624×360 + 2 步 + **全 bf16 DiT（零 FP8 量化）** +
+   精确 store + first 静态文本 + VAE fp16，输出端干净 2x 双三次放大 → **1248×720**，MJPEG q95 双向，
+   **关闭 USM / 分块增益 / CAS / 局部合成**（避免锐化白边与软掩膜造成的原人物五官/眼镜透出虚影）。
+   帧率只从第 1、2、4–6、8、9 条的逐位无损优化获得：live 624×360 实测 **9.1–10.3 fps**，
+   是用户认可的最初 8 GB 显存 bf16 部署（624×360 / 2 步 / ~4.2–4.8 fps）的约 **2 倍**，
+   且输出像素无量化、无降分辨率、无后处理伪影；另去掉 nvJPEG 路径上的全设备 `torch.cuda.synchronize()`，
+   消除隔 chunk 约 0.5 s 的纯等待（`jpeg` 0.52 s → 0.06–0.08 s）。
+   历史上为满足 ≥25 fps 的 360×192 / 2 步 + FP8 + USM/CAS/局部合成档保留为可选预设（见“使用”），不再作为默认。
 8. **VAE 融合 RMSNorm(+swish) 内核**（`JOYOMNI_VAE_FUSED_NORM=1`）：上游 `F.normalize` 在 fp16 autocast 下被提升到
    fp32，导致每个 residual block 的 swish/add 都在 fp32 上多跑好几遍显存；NVRTC 内核 `vae_rmsnorm_swish_f16` 用 fp32 数学、
    fp16 I/O 一次算完 norm(+swish)。decode 172→104 ms、encode 93→51 ms、pseudo 21→13 ms，对 fp32 真值精度与原路径相同
@@ -30,25 +32,25 @@
 
 ## 当前状态（已验证）
 
-- 官方服务跑在 **`http://127.0.0.1:8081/`**，默认即 ≥25 fps 档：
-  `360×192`、`--num-inference-steps 2`、`--fps 30`、`--output-quality 92`、`--downlink-codec mjpeg`、
-  `--uplink-codec mjpeg`、  `--face-gate-stable-frames 12`、`--face-gate-move-eps 0.03`、
+- 官方服务跑在 **`http://127.0.0.1:8081/`**，默认即**全输出画质档**：
+  `624×360`、`--num-inference-steps 2`、`--fps 24`、`--output-quality 95`、`--downlink-codec mjpeg`、
+  `--uplink-codec mjpeg`（输出经 2× bicubic → **1248×720**）；
+  `JOYOMNI_FP8_IMG=0`、`JOYOMNI_FP8_TXT=0`、`JOYOMNI_NATIVE_FP8=0`（**DiT 全 bf16，零量化**）、
+  `JOYOMNI_POST_USM=0`、`JOYOMNI_POST_USM2=0`、`JOYOMNI_POST_TILE_HI=0`、`JOYOMNI_POST_CAS=0`、
+  `JOYOMNI_LOCAL_COMP=0`（全帧 DiT 输出，无锐化白边、无软掩膜虚影）；
+  保留全部无损加速：`JOYOMNI_STATIC_TEXT=1` / `MODE=first`、`JOYOMNI_KVSTORE_APPROX=0`、
+  `JOYOMNI_VAE_PRECISION=fp16`、`JOYOMNI_VAE_GRAPH=1`、`JOYOMNI_VAE_FUSED_NORM=1`、
+  `JOYOMNI_FUSED_KV=1`、`JOYOMNI_CUDA_GRAPH=1`、`JOYOMNI_NVRTC_KERNELS=1`、`JOYOMNI_NATIVE_OPS=1`；
+  `JOYOMNI_UI_UPLINK_QUALITY=0.95`、`JOYOMNI_UI_DOWNLINK_TIERS=60,85,95`、
+  `JOYOMNI_UI_RES_NOTICE`（把浏览器“画质有所下降”的黄色横幅改为准确的“全 bf16 精度生成 + 2× 输出”文案）；
+  门控沿用放宽参数：`--face-gate-stable-frames 12`、`--face-gate-move-eps 0.03`、
   `--face-gate-settle-drift 0.07`、`--face-gate-score 0.28`、`--presence-absent-frames 40`、
-  `--person-count-change-frames 48`、`--kv-reset-frames 3600`（放宽“保持不动”门槛 + 眼镜反光/低头容忍约 1.7 s 不黑屏重置 + 周期校准 600→3600 帧）、
-  `JOYOMNI_STATIC_TEXT_MODE=first`、`JOYOMNI_KVSTORE_APPROX=0`、
-  `JOYOMNI_VAE_PRECISION=fp16`、`JOYOMNI_VAE_GRAPH=1`、`JOYOMNI_VAE_FUSED_NORM=1`、`JOYOMNI_FUSED_KV=1`、
-  `JOYOMNI_UI_UPLINK_QUALITY=0.92`、`JOYOMNI_UI_DOWNLINK_TIERS=60,85,92`、`JOYOMNI_POST_SCALE=2`、`JOYOMNI_POST_USM=70`、`JOYOMNI_POST_USM2=35`、
-  `JOYOMNI_POST_TILE_HI=3.2`、`JOYOMNI_POST_TILE_LO=0`、`JOYOMNI_POST_TILE_BLOCKS=12`、
-  `JOYOMNI_POST_CAS=1`、`JOYOMNI_POST_CAS_K=6`（12×12 分块自适应增益 + 3×3 局部对比度门控，
-  `JOYOMNI_POST_CAS=0` 退回纯分块增益，`JOYOMNI_POST_TILE_HI=0` 一键退回全局 USM）；
-  局部角色替换默认开启 `JOYOMNI_LOCAL_COMP=1`（`JOYOMNI_LOCAL_COMP_USM=110`、`_USM2=35`、
-  `_DIFF_LO=0.03`、`_HI=0.11`、`_PRIOR=1`）：只用已有 YuNet 人脸中心圈出人物 ROI，在 ROI 内计算
-  输入/输出差异软掩膜 + 实心脸部 core 并做前景 CAS 门控 USM，**背景保持原始摄像头 2x 放大逐位不变**、
-  不参与重绘/锐化；真实摄像头帧 + 动漫参考 A/B：背景平均绝对差 2.99→0.04、人物区 lap_var
-  137.9→216.8（+57%），实测 25.28 fps（`JOYOMNI_LOCAL_COMP=0` 一键退回全局 CAS 分块 USM）；
-  启动日志会打印 `img=fp8 (40/40), txt=fp8 (40/40)`、`STATIC-TEXT cached txt KV ...`
-  （chunk 0 结束后还有 `STATIC-TEXT captured real txt KV from chunk0: ...`）、
-  `#####[GRAPH] captured whole-chunk graph ... (approx_kvstore=0, fused_kv=1)`。
+  `--person-count-change-frames 48`、`--kv-reset-frames 3600`。
+  启动日志会打印 `img=bf16 (requested=no; FP8 blocks=0/40), txt=bf16 ...`、
+  `STATIC-TEXT cached txt KV ...`、`#####[GRAPH] captured whole-chunk graph ...`；
+  实测 624×360 / 2 步 / q95：**9.1–10.3 fps**（8 帧/chunk、chunk 周期 ~1.4–1.6 s，显存 60.8/109.7 GiB）。
+  真实摄像头帧 + 动漫参考图 A/B：人物五官/眼镜透出的虚影完全消失，无锐化白边，
+  同尺寸清晰度（lap_var@624×360）**757.9** vs 旧 360×192 局部合成档 161.72。
 - 新增文件：
   - `static_text.py`：静态文本 KV 构建（`build_static_text_kv`）、按步设置（`set_static_text_step`）与
     chunk 0 真实 K/V 捕获（`reset_txt_capture` / `collect_txt_capture`，`JOYOMNI_STATIC_TEXT_MODE=first`）。
@@ -477,32 +479,33 @@ JOYOMNI_STATIC_TEXT_MODE=zero JOYOMNI_KVSTORE_APPROX=1 JOYOMNI_KVSTORE_APPROX_1S
 | `JOYOMNI_STATIC_TEXT_MODE` | first | `first`=chunk 0 跑完整动态文本流并冻结其真实逐层 txt K/V（推荐）；`zero`=仅用 prompt embedding 算零阶缓存，**编辑指令会失效** |
 | `JOYOMNI_KVSTORE_APPROX` | 0 | 1=用最后一步去噪的 img K/V 近似 clean KV store（省一次前向；2 步下明显降质，默认关） |
 | `JOYOMNI_KVSTORE_APPROX_1STEP` | 0 | 1=允许在 1 步推理时也启用近似 store（近似值等于用纯噪声输入的 K/V） |
-| `JOYOMNI_FP8_STATIC` | 1 | 1=单次饱和 cast 取代逐层动态 amax 归约（42 dB vs 动态，+4–5%） |
+| `JOYOMNI_FP8_STATIC` | 0 | 1=单次饱和 cast 取代逐层动态 amax 归约（42 dB vs 动态，+4–5%；全 bf16 默认无需开启） |
 | `JOYOMNI_PROMPT_MAX_TOKENS` | 0 | >0 时把文本条件截到末尾 N token（省一点算力但明显降质，默认关） |
 | `JOYOMNI_NATIVE_OPS` | 1 | 原生 ATen 算子层 vs 纯 Python shim |
 | `JOYOMNI_NVRTC_KERNELS` | 1 | NVRTC 手写融合内核（0 回退 ATen 链） |
-| `JOYOMNI_NATIVE_FP8` | 1 | `Fp8Linear` 走 cuBLASLt `torch._scaled_mm` |
-| `JOYOMNI_FP8_IMG` / `JOYOMNI_FP8_TXT` | 1 / 1 | 图像流 / 文本流 FP8 线性层 |
+| `JOYOMNI_NATIVE_FP8` | 0 | 1=`Fp8Linear` 走 cuBLASLt `torch._scaled_mm`（默认 0=全 bf16 无量化） |
+| `JOYOMNI_FP8_IMG` / `JOYOMNI_FP8_TXT` | 0 / 0 | 图像流 / 文本流 FP8 线性层（默认 0=全 bf16；设为 1/1 可换约 +20% fps，属量化折中） |
 | `JOYOMNI_CUDA_GRAPH` | 1 | 整 chunk CUDA Graph 捕获重放 |
 | `JOYOMNI_CUDNN_BENCHMARK` | 1 | VAE conv3d 的 cuDNN autotune |
 | `JOYOMNI_VAE_PRECISION` | fp16 | VAE 精度（官方默认 bf16；fp16 同速、对 fp32 误差 68.4 vs 59.4 dB，编码 latent 误差小 10 倍） |
 | `JOYOMNI_VAE_GRAPH` | 1 | 1=VAE encode/decode/pseudo 按形状缓存 CUDA Graph 重放（输出逐位一致；576×336 下省约 20–30 ms/chunk） |
 | `JOYOMNI_VAE_FUSED_NORM` | 1 | 1=NVRTC 融合 VAE RMSNorm(+swish)（fp32 数学/fp16 IO）；decode 172→104 ms、encode 93→51 ms、pseudo 21→13 ms，精度与 fp16 参考路径相同 |
 | `JOYOMNI_FUSED_KV` | 1 | 1=DiT 每层单个持久 `[pool\|img\|txt]` KV 缓冲，去掉每层每步 2 次 `torch.cat`（~47 ms/chunk）；与基线逐位一致 |
-| `JOYOMNI_UI_UPLINK_QUALITY` | 0.92 | 改写浏览器“上传清晰度-高/自动高”档的 JPEG 质量（原始硬编码 0.6） |
-| `JOYOMNI_UI_DOWNLINK_TIERS` | 60,85,92 | 改写浏览器“下传清晰度”三档 `Q_TIERS`（原始硬编码 `[20,40,60]`，连“自动”和“高”都只有 q60，会覆盖服务端 `--output-quality 92`）；默认空=保持原样 |
-| `JOYOMNI_POST_SCALE` | 2 | 输出端双三次放大倍数（1=关；2 时 360×192→720×384，576×336→1152×672） |
-| `JOYOMNI_POST_USM` | 70 | 输出链第一级 3x3 细粒度 USM 百分比（0=关；旧默认 45 偏软，80+ 单级会出现光晕） |
-| `JOYOMNI_POST_USM2` | 35 | 输出链第二级 5x5 中半径 USM 百分比（0=关；与第一级叠加后 lap_var 3.4→5.9–6.6） |
-| `JOYOMNI_POST_TILE_HI` | 3.2 | 分块自适应增益上限（0=关，退回全局 70/35 USM）。按块高频能量分配 USM 增益，平坦块不增强，避免全局锐化把平坦区噪声/压缩块放大成「塑料感」；第 26 轮真实摄像头帧 A/B 发现 HI=6 会把脸部/衣领提出发白描边，故降到 3.2（可选更激进档 6） |
+| `JOYOMNI_UI_UPLINK_QUALITY` | 0.95 | 改写浏览器“上传清晰度-高/自动高”档的 JPEG 质量（原始硬编码 0.6） |
+| `JOYOMNI_UI_DOWNLINK_TIERS` | 60,85,95 | 改写浏览器“下传清晰度”三档 `Q_TIERS`（原始硬编码 `[20,40,60]`，连“自动”和“高”都只有 q60，会覆盖服务端 `--output-quality`）；默认空=保持原样 |
+| `JOYOMNI_UI_RES_NOTICE` | 自定义文案 | 格式 `中文\|English`，env-gated 改写浏览器顶部“本演示运行在 {res} 而非模型原生 1248×720，画质下降”的黄色横幅；默认空=官方原文 |
+| `JOYOMNI_POST_SCALE` | 2 | 输出端双三次放大倍数（1=关；2 时 624×360→1248×720，360×192→720×384） |
+| `JOYOMNI_POST_USM` | 0 | 输出链第一级 3x3 USM 百分比（0=关；全输出模式关闭以杜绝白边/过锐伪影，可选 70 提锐度） |
+| `JOYOMNI_POST_USM2` | 0 | 输出链第二级 5x5 USM 百分比（0=关；可选 35） |
+| `JOYOMNI_POST_TILE_HI` | 0 | 分块自适应增益上限（0=关，全输出模式关闭；可选 3.2 分块提锐 / 6 更激进） |
 | `JOYOMNI_POST_TILE_LO` | 0 | 分块增益下限（平坦块保留的最小增益比例） |
 | `JOYOMNI_POST_TILE_BLOCKS` | 12 | 分块数（长宽各切 N 块，双线性羽化避免块边界） |
-| `JOYOMNI_POST_CAS` | 1 | 局部对比度自适应门控（0=关，退回纯分块增益）。在 12×12 块增益之上逐像素乘 3×3 灰度动态范围门 `rng/(rng+K/255)`，压制块内平坦处的 JPEG 噪声与孤立脉冲、保留真实边缘（AMD FidelityFX-CAS 思路） |
+| `JOYOMNI_POST_CAS` | 0 | 局部对比度自适应门控（0=关；可选 1 与 `TILE_HI=3.2` 配合） |
 | `JOYOMNI_POST_CAS_K` | 6 | CAS 门控半响应阈值（以 0–255 灰度动态范围计，越小越激进） |
-| `JOYOMNI_LOCAL_COMP` | 1 | 局部角色替换（默认 1；0=退回原全局 CAS 分块 USM 链）。仅对已有 YuNet 人脸中心圈出的头肩 ROI 实时计算输入/输出差异软掩膜 + 实心脸部 core，把生成结果中的人物贴回原始摄像头 2x 放大画面，并对人物区单独做增强 USM；ROI 外的背景逐位不动，不重绘也不锐化 |
-| `JOYOMNI_LOCAL_COMP_USM` / `_USM2` | 110 / 35 | 仅作用于人物区的前景 3×3 / 5×5 USM 百分比（带 3×3 CAS 门控），背景完全不锐化 |
+| `JOYOMNI_LOCAL_COMP` | 0 | 局部角色替换（默认 **0=关**，全帧 DiT 输出；设 1 开启 ROI 局部合成）。2026-12-23 真实 UI A/B 发现软掩膜在头发/眼镜/脸颊边缘未盖实，原人物五官会透过生成角色形成**虚影**，故全输出模式默认关闭 |
+| `JOYOMNI_LOCAL_COMP_USM` / `_USM2` | 0 / 0 | 仅作用于人物区的前景 USM 百分比（开启 `LOCAL_COMP=1` 时可设 110 / 35） |
 | `JOYOMNI_LOCAL_COMP_DIFF_LO` / `_HI` | 0.03 / 0.11 | 输入与输出差异转掩膜的归一化阈值区间（[0,1] 空间） |
-| `JOYOMNI_LOCAL_COMP_PRIOR` | 1 | 是否用已有 YuNet 人脸中心构造头+躯干软先验与实心脸部 core（防止原眼镜/眼睛透出） |
+| `JOYOMNI_LOCAL_COMP_PRIOR` | 0 | 是否用已有 YuNet 人脸中心构造头+躯干软先验与实心脸部 core；全输出模式关闭 |
 | `JOYOMNI_LOCAL_COMP_DEBUG` | 0 | 1=首个 chunk 导出 `joyai-compat/local_comp_debug/{src,gen,mask,comp}.png` 供对齐诊断 |
 | `JOYOMNI_SIGMA_SHIFT` | 空 | 覆盖 flow-matching 的 `sd3_time_shift` shift（训练值 5.159）。不改步数、不增前向；1 = 均匀 sigma（社区 `sgm_uniform` 思路），越小则末步噪声起点越低、跨度越小 |
 | `JOYOMNI_SIGMAS` | 空 | 显式指定 `num_inference_steps+1` 个降序 sigma（须 1 开头、0 结尾），优先级高于 `JOYOMNI_SIGMA_SHIFT`；用于精细扫 SNR 落点 |
@@ -531,15 +534,32 @@ python quality_eval.py --out qe6 --ref-ip 032fa073-cff1-4f80-8871-2638d24e01d5 -
 python bench_vae.py
 ```
 
+## 2026-12-23 全输出画质档（虚影排查与无损帧率）
+
+- **虚影根因**：上一版「局部角色替换」用输入/输出像素差 + YuNet 人脸头肩先验生成软掩膜，
+  把原始摄像头画面作为清晰背景，仅把生成人物贴回。真实 UI 上头发、眼镜框、脸颊等低差异区域
+  掩膜未盖实，原人物的眼镜/五官从生成的奥特曼脸上透出，形成明显**双影/虚影**；
+  叠加强 USM 还会在脸/衣领边缘出现白描边。全输出模式将 `JOYOMNI_LOCAL_COMP=0`、
+  `JOYOMNI_POST_USM/USM2/TILE_HI/CAS=0`，由全帧全精度 DiT 直接出图，虚影与白边彻底消失。
+- **画质档位**：624×360 / 2 步 / 全 bf16（FP8 blocks=0/40）/ 精确 store / first 静态文本 / VAE fp16，
+  输出干净 2× bicubic 放大至 1248×720、MJPEG q95。真实摄像头帧 + 动漫参考 A/B：
+  同尺寸清晰度 lap_var@624×360 **757.9**（旧 360×192 局部合成档仅 161.72），五官与线条干净、无重影。
+- **帧率完全从无损方向获得**：保留 NVRTC 融合内核、VAE 融合 RMSNorm+swish、DiT 融合 KV、
+  VAE/DiT CUDA Graph、静态文本 KV、精确 KV store，并去掉 nvJPEG 路径上的全设备
+  `torch.cuda.synchronize()`（原本隔 chunk 被迫等待并发 DiT，造成约 0.5 s 纯 stall；
+  现 `jpeg` 0.52 s → 0.06–0.08 s）。实测 **9.1–10.3 fps**，约为用户最初认可的
+  8 GB 显存 bf16 部署（4.2–4.8 fps）的 2 倍；相同画质与分辨率下再提帧率受 GPU 带宽上限约束，
+  只能靠量化/降分辨率/减步数，均与本档「全输出」目标冲突，故不再默认采用。
+
 ## 已知限制与权衡
 
-- 默认档仍有损：360×192 + 2 步 + 精确 store + `first` 静态文本 + 静态 FP8 + VAE fp16，输出端 2x 放大 +
-  12×12 分块自适应两级 USM 后以 MJPEG q92 发送（放大/锐化是显示端增强，不增加生成细节；真实细节来自 360×192 的生成结果）。
-  分块增益只解决「越处理越糊」的次生问题（平坦区噪声/压缩块被全局放大），不解决 2 步 + 低分辨率已经丢掉的真实高频。
-- **吞吐换清晰度**：新默认 360×192 / 2 步 live websocket 实测 26.4 fps（0.303 s/chunk，720×384）；
-  更清晰档 384×216 / 2 步 ≈21 fps（768×432）、432×240 / 3 步 ≈14–15 fps、576×336 / 3 步 ≈10 fps
-  （0.76–0.79 s/chunk，1152×672）；最流畅档 288×168 / 2 步 ≈30–32 fps 但画面更软。
-  2 步在 360×192 可用，在 576×336 会换帽/身份漂移（不能降步数）。
+- 默认档为**全输出画质档**（624×360 / 2 步 / 全 bf16 / 精确 store / first 静态文本 / VAE fp16，
+  2× bicubic → 1248×720，MJPEG q95，**零量化、零锐化、零局部合成**）；
+  输出端 2× 放大是整数倍显示放大，不增加生成端高频，真实细节来自 624×360 全精度生成结果。
+- **吞吐与画质的取舍**：全输出档 live websocket 实测 9.1–10.3 fps（chunk 周期 1.14–1.6 s，8 帧/chunk，
+  显存 60.8/109.7 GiB）。可选折中档（均需显式改 env/参数）：开启静态 FP8 可到 ~11 fps、360×192/2 步 + FP8 +
+  USM/CAS 可到 ≥25 fps、432×240/3 步 ≈14–15 fps、576×336/3 步 ≈10 fps；
+  2 步在 624×360 可用，在 576×336 会换帽/身份漂移（不能降步数）。
 - **“保持不动，正在稳定画面”频次**：来自人脸/人体门控与周期校准重置（`--kv-reset-frames`，旧 600 ≈ 20 s，
   新 1800 ≈ 60 s）+ 稳定帧数 24→12 + 位移/漂移容差放宽；若仍嫌频繁可再传 `--kv-reset-frames 0` 关闭周期重置，
   或关 UI 的“人脸检测”开关（同时失去防重影/多人保护）。
@@ -547,12 +567,13 @@ python bench_vae.py
   3 步近似 KV store（省一次前向）在 576×336 上实测发散（vs 精确 store 仅 8.95 dB / mean_abs 54），不可用。
 - **分辨率坑**：模型并不是任意 24 倍数都能稳定工作：456×264、480×240/264/288、504×288、528×288 会构图/身份漂移，
   432×240、528×264、576×336、624×360 正常；换新分辨率前先用 `quality_eval.py` 看几帧。
-- 上行/下行默认都强制 MJPEG（质量 92 / 0.92）。如果想让浏览器改回 H.264（省带宽），去掉启动参数
-  `--downlink-codec mjpeg --uplink-codec mjpeg` 即可，但画质会下降（crf20 比 q92 低约 8 dB）。
-- 浏览器“下载清晰度”档位按钮仍是 20/40/60：初始值为服务端下发的 92，手动点低/中/高会把它降到 20/40/60。
-- **30 fps 节奏 ≠ 30 fps 吞吐**（上一版）：288×168 下 2 步精确每 chunk 要做 3 次 DiT 前向（2 去噪 + 1 store），
-  本机总 GPU 功约 0.30 s → 上限约 27 fps；要 ≥30 fps 得少一次前向（近似 store 或 1 步），都会明显降质。
-- 624×360 / 2 步精确路径在本机仍只有约 7 fps（FP8 权重流式读取 + VAE 争抢）。
+- 上行/下行默认都强制 MJPEG（质量 95 / 0.95）。如果想让浏览器改回 H.264（省带宽），去掉启动参数
+  `--downlink-codec mjpeg --uplink-codec mjpeg` 即可，但画质会下降（crf20 比 q95 低约 10 dB）。
+- 浏览器“下载清晰度”三档按钮已由 `JOYOMNI_UI_DOWNLINK_TIERS=60,85,95` 改写为 60/85/95（默认高/自动=q95，
+  与服务端 `--output-quality 95` 一致，不会再被旧 UI 的 q60 悄悄覆盖）。
+- **播放节奏 ≠ 生成吞吐**：前端队列按 `--fps 24` 平滑播放；全输出档受 bf16 权重读取带宽限制，
+  每 chunk 3 次 DiT 前向（2 去噪 + 1 store）实测约 0.75–1.05 s，吞吐 9.1–10.3 fps。
+  要 ≥25 fps 必须量化或降分辨率/步数，不符合全输出档目标。
 - 极小分辨率（≤240×144）下模型构图会漂移（镜头持续推近或停在衣袍上不跟脸），不建议低于 288×168 当默认。
 - **`bench_ws.py` 的 `last.jpg` 不能用来评判画质**：它合成的是对抗性输入（参考图 `032fa073` 明代帝王肖像 + 源帧 `0d0ce291` 白底蓝西装男，再做 1.35× 随机裁剪/平移），
   两者姿态/画风/服装完全不匹配且源帧被裁掉头脚；输出出现“脸被裁、五官拉长、衣服破碎、大片白底”属该退化输入下的结构崩坏，

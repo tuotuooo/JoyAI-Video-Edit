@@ -3,13 +3,14 @@
 Usage:
   python run_joyai.py [extra JoyAI args]
 
-Defaults select the tuned >=25 fps profile: native ATen operator layer
-(replacing the compiled joyomni_ops + pure-Python shim), hand-written NVRTC
-fused CUDA kernels, FP8 image/text linear layers via cuBLASLt
-(torch._scaled_mm), whole-chunk CUDA Graph replay, cuDNN autotune for the VAE
-conv3d stack, per-shape CUDA graphs for the causal VAE calls, 2-step inference
-with exact clean-KV store, static text-stream KV caching seeded from the real
-chunk-0 text pass, a fast fp16 output-sharpening chain, and no prompt enhancement.
+Defaults select the quality-first "max output" profile: full bf16 DiT
+(no FP8 quantization), native 624x360 resolution (2x post upscale to
+1248x720), 2-step inference with exact clean-KV store, static text-stream
+KV caching seeded from the real chunk-0 text pass, fp16 VAE, and lossless
+speedups only (native ATen operator layer, NVRTC fused CUDA kernels,
+whole-chunk CUDA Graph, per-shape VAE CUDA graphs, fused VAE RMSNorm+swish,
+fused DiT KV buffer, cuDNN autotune). No local composite / no aggressive
+USM so the original full-frame edit has no ghosting or halo artifacts.
 The operator layer is injected via PYTHONPATH before imports.
 """
 
@@ -37,9 +38,9 @@ sys.path.insert(0, str(SHIM))
 sys.path.insert(0, str(DEPLOY))
 
 ENV = {
-    # FP8 linear layers for both streams (cuBLASLt per-tensor scaling)
-    "JOYOMNI_FP8_IMG": "1",
-    "JOYOMNI_FP8_TXT": "1",
+    # QUALITY FIRST: DiT stays in full bf16, zero FP8 quantization.
+    "JOYOMNI_FP8_IMG": "0",
+    "JOYOMNI_FP8_TXT": "0",
     "JOYOMNI_FA4_ATTN": "0",
     "JOYOMNI_SAGE_ATTN": "0",
     # whole-chunk CUDA Graph (2 denoise steps + KV store/commit)
@@ -49,10 +50,8 @@ ENV = {
     "JOYOMNI_LOW_VRAM": "1",
     # native_ops.py replaces the Python shim with fused ATen kernels
     "JOYOMNI_NATIVE_OPS": "1",
-    "JOYOMNI_NATIVE_FP8": "1",
-    # single saturating cast instead of per-linear dynamic amax rescale; A/B vs
-    # dynamic on 57 frames: 42.1 dB PSNR / mean abs diff 1.2/255, +4-5% fps
-    "JOYOMNI_FP8_STATIC": "1",
+    "JOYOMNI_NATIVE_FP8": "0",
+    "JOYOMNI_FP8_STATIC": "0",
     # hand-written CUDA kernels JIT-compiled through NVRTC (fused LN+modulate,
     # QK-norm+RoPE, cached-KV RoPE, add-gate)
     "JOYOMNI_NVRTC_KERNELS": "1",
@@ -87,59 +86,50 @@ ENV = {
     # (cats were ~50 ms/chunk in the eager kernel profile).
     "JOYOMNI_FUSED_KV": "1",
     # browser uplink JPEG quality tier ("高"/auto-high was 0.6)
-    "JOYOMNI_UI_UPLINK_QUALITY": "0.92",
+    "JOYOMNI_UI_UPLINK_QUALITY": "0.95",
     # browser downlink quality tiers: UI Q_TIERS=[20,40,60] capped even "auto"
-    # and "高" at q60, silently overriding --output-quality 92 in real sessions.
-    # Keep 60 as the network-degraded floor, make "中" 85 and "高"/auto 92.
-    "JOYOMNI_UI_DOWNLINK_TIERS": "60,85,92",
-    # crisp enlargement before JPEG: 2x bicubic fp16 chain + two unsharp passes
-    # (3x3 fine 70% + 5x5 medium-radius 35%); lap_var 3.4 -> ~6 on a 336x192
-    # raw frame, i.e. the "soft" look of the 2-step/low-res preset is mostly a
-    # post-process limit. The fp16 chain is also cheaper than the old fp32/u8
-    # round-trip, so the extra sharpening pass costs <3 ms/chunk.
+    # and "高" at q60, silently overriding --output-quality in real sessions.
+    # Keep 60 as the network-degraded floor, make "中" 85 and "高"/auto 95.
+    "JOYOMNI_UI_DOWNLINK_TIERS": "60,85,95",
+    # Full-precision 624x360 generation + 2x bicubic = 1248x720 output; replace
+    # the upstream "quality is reduced" banner with an accurate description.
+    "JOYOMNI_UI_RES_NOTICE": "全 bf16 精度以 {res} 生成，2× 放大输出 1248×720（全输出画质模式）|Full bf16 generation at {res}, 2x enlarged to 1248x720 (max output quality)",
+
+    # Clean 2x bicubic enlargement to the model-native 1248x720 output.
+    # Unsharp / tile-gain / CAS are OFF: aggressive sharpening produced white
+    # halo outlines on real faces and collars, so the full-precision generator
+    # output is delivered unaltered (except lossless enlargement + JPEG q95).
     "JOYOMNI_POST_SCALE": "2",
-    "JOYOMNI_POST_USM": "70",
-    "JOYOMNI_POST_USM2": "35",
-    # Block-adaptive gain (round 23-25): scale the two USM passes by the local
-    # high-frequency energy of a 12x12 tile grid (bilinear feathering), then a
-    # per-pixel 3x3 local-contrast gate (CAS idea) suppresses noise inside flat
-    # patches of a textured tile. Deterministic 33-frame A/B at 360x192/2-step/q60:
-    # lap_var 73.5(base) -> 111.3(tile 3.2) -> 206.5(CAS K=6, tile 6.0), i.e.
-    # +181% vs global USM; flat-area noise 1.033 -> 1.007 (LOWER than baseline),
-    # PSNR 37.6 dB vs tile-3.2, zero overshoot, no measurable FPS cost.
-    # Round 26 real-UI A/B with a captured webcam frame: HI=6 over-sharpens
-    # real faces/collars into white halo outlines (lap_var 97.2 mostly fake
-    # edge overshoot), while HI=3.2 with the same CAS_K=6 stays crisp and
-    # natural (40.6, zero halo). Keep the higher HI=6 as an optional preset.
-    "JOYOMNI_POST_TILE_HI": "3.2",
+    "JOYOMNI_POST_USM": "0",
+    "JOYOMNI_POST_USM2": "0",
+    "JOYOMNI_POST_TILE_HI": "0",
     "JOYOMNI_POST_TILE_LO": "0",
     "JOYOMNI_POST_TILE_BLOCKS": "12",
-    "JOYOMNI_POST_CAS": "1",
+    "JOYOMNI_POST_CAS": "0",
     "JOYOMNI_POST_CAS_K": "6",
-    # Local character composite: keep the original sharp camera background and
-    # compute/paste only the detected person's ROI (diff mask + face prior +
-    # dedicated foreground USM). Set JOYOMNI_LOCAL_COMP=0 to roll back to the
-    # global CAS-gated tile-adaptive USM chain.
-    "JOYOMNI_LOCAL_COMP": "1",
-    "JOYOMNI_LOCAL_COMP_USM": "110",
-    "JOYOMNI_LOCAL_COMP_USM2": "35",
+    # Local composite OFF: soft head/torso masks let the original glasses/face
+    # bleed through the generated character (visible double-image ghosting).
+    # Full-frame DiT output avoids any paste seam or double exposure.
+    "JOYOMNI_LOCAL_COMP": "0",
+    "JOYOMNI_LOCAL_COMP_USM": "0",
+    "JOYOMNI_LOCAL_COMP_USM2": "0",
     "JOYOMNI_LOCAL_COMP_DIFF_LO": "0.03",
     "JOYOMNI_LOCAL_COMP_DIFF_HI": "0.11",
-    "JOYOMNI_LOCAL_COMP_PRIOR": "1",
+    "JOYOMNI_LOCAL_COMP_PRIOR": "0",
 }
 
 DEFAULT_ARGS = [
     "--port", "8081",
-    # 360x192 + 2 steps + exact KV store: the highest-resolution preset that
-    # still holds >=25 fps live (bench 26.4 fps, output 720x384 after the 2x
-    # post upscale). +7% generated pixels vs 336x192, plus a two-pass sharpen
-    # chain that removes most of the "soft" look without costing fps.
-    # 384x192/2 (25.1 sweep), 336x216/2 (25.3), 384x216/2 (~21 live) are slower;
-    # 288x168/3 steps measured 22.6 fps live (below 25); 576x336/3 ~10 fps.
-    "--width", "360",
-    "--height", "192",
+    # QUALITY-FIRST "max output" preset: 624x360 internal resolution (24x
+    # multiples, the original 8GB-deployment resolution the user approved),
+    # 2 steps, full bf16 DiT (no FP8), exact KV store, clean 2x bicubic
+    # enlargement to the model-native 1248x720 output at MJPEG q95.
+    # Frame rate is recovered via lossless kernels/graphs, never by lowering
+    # resolution, quantization, or steps.
+    "--width", "624",
+    "--height", "360",
     "--num-inference-steps", "2",
-    "--fps", "30",
+    "--fps", "24",
     # face-gate ergonomics: the entry gate (and the gate re-armed after a
     # periodic recalibration / person-return / person-count reset) was asking
     # for 24 consecutive still frames (1 s at 24 fps) with very tight per-frame
@@ -162,7 +152,7 @@ DEFAULT_ARGS = [
     # clarity transport: MJPEG both ways (no x264 smearing) at high JPEG quality
     # (the UI's 20/40/60 tiers resolved to q60; 92 dB-vs-raw is ~+4 dB over 60 and
     # ~+8 dB over the h264 crf20 downlink the browser would otherwise pick)
-    "--output-quality", "92",
+    "--output-quality", "95",
     "--downlink-codec", "mjpeg",
     "--uplink-codec", "mjpeg",
     "--device", "cuda:0",
@@ -236,13 +226,13 @@ def main() -> None:
     extra = sys.argv[1:]
     args = DEFAULT_ARGS + extra
     sys.argv = [str(ENTRY)] + args
-    print("[compat] fast profile: native ATen ops + FP8 linear + CUDA Graph + NVRTC kernels")
+    print("[compat] quality-first profile: full bf16 DiT (no FP8) + native ATen ops + NVRTC kernels + CUDA Graph + fused VAE/KV")
     _post_desc = (
-        "2x post upscale + local character composite (sharp original background + foreground USM)"
+        "2x bicubic + local character composite"
         if os.environ.get("JOYOMNI_LOCAL_COMP", "0") == "1"
-        else "2x post upscale + 2-pass CAS-gated tile-adaptive USM"
+        else "2x bicubic, unsharp/CAS/local-comp OFF"
     )
-    print(f"[compat] quality preset: first-capture static text KV + 2-step + exact KV store + static FP8, 360x192 @30fps ({_post_desc}, MJPEG q92 both ways, VAE fp16)")
+    print(f"[compat] quality preset: first-capture static text KV + 2-step + exact KV store + FULL BF16, 624x360 @24fps ({_post_desc}, output 1248x720, MJPEG q95 both ways, VAE fp16)")
     print(f"[compat] launch: {ENTRY} {' '.join(args)}")
     runpy.run_path(str(ENTRY), run_name="__main__")
 

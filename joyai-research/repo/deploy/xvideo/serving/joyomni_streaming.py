@@ -2374,9 +2374,14 @@ class JoyOmniV2VStreamingSession:
         if _NVJPEG_OK and frames_chw.device.type == "cuda":
             started = time.perf_counter()
             try:
+                # Only wait on this postprocess stream. A device-wide synchronize
+                # here would block on the concurrent DiT/VAE streams (the next
+                # chunk's denoise), adding ~0.5s of pure stall every other chunk
+                # at 624x360; the CUDA event chain already guarantees all input
+                # pixels are ready on this stream, and encode_jpeg's CPU outputs
+                # are synchronized with it. Bit-identical JPEG bytes.
                 torch.cuda.current_stream(frames_chw.device).synchronize()
                 encoded = _tv_encode_jpeg(list(frames_chw.unbind(0)), quality=quality)
-                torch.cuda.synchronize(frames_chw.device)
                 jpegs = [bytes(e.cpu().numpy()) for e in encoded]
                 if profile is not None:
                     profile["jpeg_encode_s"] = float(profile.get("jpeg_encode_s", 0.0)) + (

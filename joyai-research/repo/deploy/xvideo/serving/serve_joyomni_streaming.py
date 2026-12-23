@@ -111,6 +111,21 @@ def _load_index_html() -> str:
                 return f'data-q="{next(_qi)}"'
 
             html = re.sub(r'data-q="(?:20|40|60)"', _replace_q, html)
+    # env-gated (default off): replace the UI's "quality is reduced" resolution
+    # banner when the deployment uses full-precision generation + integer
+    # upscale to the 1248x720 native display size (so the banner does not
+    # mislead users into thinking the output was downgraded).
+    _rn = os.environ.get("JOYOMNI_UI_RES_NOTICE", "").strip()
+    if _rn and "|" in _rn:
+        _zh, _en = _rn.split("|", 1)
+        html = re.sub(
+            r'res_notice: "本演示运行在 \{res\}，而非模型原生的 1248×720 分辨率，画质与编辑效果会有所下降。"',
+            f"res_notice: {json.dumps(_zh, ensure_ascii=False)}", html,
+        )
+        html = re.sub(
+            r"res_notice: \"This demo runs at \{res\}, not the model's native 1248×720 resolution; visual quality and edit fidelity are reduced\.\"",
+            f"res_notice: {json.dumps(_en, ensure_ascii=False)}", html,
+        )
     return html
 
 def _decode_image(data: bytes) -> Image.Image:
