@@ -69,6 +69,8 @@ def main() -> None:
     ap.add_argument("--out", default="tile_ab")
     ap.add_argument("--configs", default="")
     ap.add_argument("--chunks", type=int, default=CHUNKS)
+    ap.add_argument("--source-ip", default="", help="override source image (path or reference ID)")
+    ap.add_argument("--ref-ip", default="", help="override reference image (path or reference ID)")
     args = ap.parse_args()
     configs = json.loads(args.configs) if args.configs else DEFAULT_CONFIGS
     out_root = HERE / args.out
@@ -83,11 +85,8 @@ def main() -> None:
     )
     print(f"[tile] load_s={time.time() - t0:.1f}", flush=True)
 
-    ref_image = Image.open(qe.resolve_ref(REF_IP)).convert("RGB")
-    src_frames = qe.make_motion_frames(qe.resolve_ref(SRC_IP))
-    frames = [f.resize((W, H), Image.LANCZOS) for f in src_frames]
-    settings = StreamingSettings(height=H, width=W, num_inference_steps=STEPS, seed=42,
-                                 max_temporal_ids=8, profile_timings=True)
+    ref_image = Image.open(qe.resolve_ref(args.ref_ip or REF_IP)).convert("RGB")
+    src_frames = qe.make_motion_frames(qe.resolve_ref(args.source_ip or SRC_IP))
     from xvideo.models.vae.vae import DiagonalGaussianDistribution as _DGD
     _DGD.sample = lambda self, generator=None: self.mean
 
@@ -95,6 +94,11 @@ def main() -> None:
         name = cfg["name"]
         out_dir = out_root / name
         out_dir.mkdir(parents=True, exist_ok=True)
+        cw, ch = int(cfg.get("w", W)), int(cfg.get("h", H))
+        cs = int(cfg.get("steps", STEPS))
+        frames = [f.resize((cw, ch), Image.LANCZOS) for f in src_frames]
+        settings = StreamingSettings(height=ch, width=cw, num_inference_steps=cs, seed=42,
+                                     max_temporal_ids=8, profile_timings=True)
         for k in ("JOYOMNI_POST_TILE_HI", "JOYOMNI_POST_TILE_LO", "JOYOMNI_POST_TILE_BLOCKS",
                   "JOYOMNI_POST_CAS", "JOYOMNI_POST_CAS_K"):
             os.environ.pop(k, None)

@@ -94,6 +94,23 @@ def _load_index_html() -> str:
         html = html.replace("uplink_quality: 0.6,", f"uplink_quality: {_upq},")
         html = html.replace("return upAutoHigh ? 0.6 : 0.4;", f"return upAutoHigh ? {_upq} : 0.4;")
         html = html.replace('data-upq="0.6"', f'data-upq="{_upq}"')
+    # env-gated (default off): the UI's Q_TIERS=[20,40,60] capped even "auto"
+    # (autoQTier=2) and "high" at q60, overriding the server's --output-quality
+    # 92 on every real browser session. JOYOMNI_UI_DOWNLINK_TIERS="60,85,92"
+    # makes auto/high default to q92 while still allowing graceful degradation.
+    _dnq = os.environ.get("JOYOMNI_UI_DOWNLINK_TIERS", "").strip()
+    if _dnq:
+        parts = [int(x) for x in _dnq.split(",") if x.strip()]
+        if len(parts) == 3 and all(1 <= x <= 100 for x in parts):
+            html = html.replace("const Q_TIERS = [20, 40, 60];",
+                                f"const Q_TIERS = [{parts[0]}, {parts[1]}, {parts[2]}];")
+            # single-pass replacement avoids chained collisions (60 -> 92 -> ...)
+            _qi = iter(parts)
+
+            def _replace_q(_m):
+                return f'data-q="{next(_qi)}"'
+
+            html = re.sub(r'data-q="(?:20|40|60)"', _replace_q, html)
     return html
 
 def _decode_image(data: bytes) -> Image.Image:

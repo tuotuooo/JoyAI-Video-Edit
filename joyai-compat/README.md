@@ -32,12 +32,13 @@
 
 - 官方服务跑在 **`http://127.0.0.1:8081/`**，默认即 ≥25 fps 档：
   `360×192`、`--num-inference-steps 2`、`--fps 30`、`--output-quality 92`、`--downlink-codec mjpeg`、
-  `--uplink-codec mjpeg`、`--face-gate-stable-frames 12`、`--face-gate-move-eps 0.03`、
-  `--face-gate-settle-drift 0.07`、`--kv-reset-frames 1800`（放宽“保持不动”门槛 + 周期校准 600→1800 帧）、
+  `--uplink-codec mjpeg`、  `--face-gate-stable-frames 12`、`--face-gate-move-eps 0.03`、
+  `--face-gate-settle-drift 0.07`、`--face-gate-score 0.28`、`--presence-absent-frames 40`、
+  `--person-count-change-frames 48`、`--kv-reset-frames 3600`（放宽“保持不动”门槛 + 眼镜反光/低头容忍约 1.7 s 不黑屏重置 + 周期校准 600→3600 帧）、
   `JOYOMNI_STATIC_TEXT_MODE=first`、`JOYOMNI_KVSTORE_APPROX=0`、
   `JOYOMNI_VAE_PRECISION=fp16`、`JOYOMNI_VAE_GRAPH=1`、`JOYOMNI_VAE_FUSED_NORM=1`、`JOYOMNI_FUSED_KV=1`、
-  `JOYOMNI_UI_UPLINK_QUALITY=0.92`、`JOYOMNI_POST_SCALE=2`、`JOYOMNI_POST_USM=70`、`JOYOMNI_POST_USM2=35`、
-  `JOYOMNI_POST_TILE_HI=6`、`JOYOMNI_POST_TILE_LO=0`、`JOYOMNI_POST_TILE_BLOCKS=12`、
+  `JOYOMNI_UI_UPLINK_QUALITY=0.92`、`JOYOMNI_UI_DOWNLINK_TIERS=60,85,92`、`JOYOMNI_POST_SCALE=2`、`JOYOMNI_POST_USM=70`、`JOYOMNI_POST_USM2=35`、
+  `JOYOMNI_POST_TILE_HI=3.2`、`JOYOMNI_POST_TILE_LO=0`、`JOYOMNI_POST_TILE_BLOCKS=12`、
   `JOYOMNI_POST_CAS=1`、`JOYOMNI_POST_CAS_K=6`（12×12 分块自适应增益 + 3×3 局部对比度门控，
   `JOYOMNI_POST_CAS=0` 退回纯分块增益，`JOYOMNI_POST_TILE_HI=0` 一键退回全局 USM）；
   启动日志会打印 `img=fp8 (40/40), txt=fp8 (40/40)`、`STATIC-TEXT cached txt KV ...`
@@ -402,6 +403,30 @@ hi≤1.6 全部**更软**：离线实验是在已锐化成片上叠增强，服�
 已写入 `run_joyai.py` 默认；live 复测 `bench_ws --profile`：输出 720×384、**26.29 fps**（≥25 达标，
 基线 26.60；首次测量撞上偶发 nvJPEG 同步抖动 24.59 fps，复测恢复），日志 0 错误。
 
+### 第 26 轮：真实 UI 场景诊断（画质上限与“替换会掉”的根因修复）
+
+用户提供真实 UI 截图（戴眼镜男士 → 古装角色替换）反馈“输出糊、替换有时掉”，从截图裁出真实摄像头帧
+`ui_probe_input.png`（YuNet 门控通过：cx=0.497、min_below=0.20）做端到端复现，定位三处此前压测未覆盖的问题：
+
+1. **下行画质被浏览器锁在 q60**：`static/index.html` 的 `Q_TIERS=[20,40,60]` 使“自动/高”都只有 q60，
+   覆盖了服务端 `--output-quality 92`（比 q92 低约 4 dB）。此前 `JOYOMNI_UI_UPLINK_QUALITY` 只修了上行 0.6→0.92。
+   已新增 `JOYOMNI_UI_DOWNLINK_TIERS=60,85,92`，由 `_load_index_html` env-gated 改写三档按钮与自动档；
+   默认空=原行为，一键回退。
+2. **“替换掉”是 presence 黑屏重置**：`server.log` 确诊 `no_face for 16 frames -> black-hold` →
+   `subject returned (stable) -> re-run startup gate (reset)` → `session reset (person_returned)`。
+   眼镜反光/低头导致 YuNet 短暂漏检，而 `--presence-absent-frames 12` 在 32fps 下缩放为 16 帧（约 0.5 s）即黑屏重开会话。
+   已改 `--face-gate-score 0.28`、`--presence-absent-frames 40`（≈1.7 s）、`--person-count-change-frames 48`、
+   `--kv-reset-frames 3600`。
+3. **后处理过锐 + 提分辨率反而漂移**：同真实帧 6 档 A/B（`tile_sweep.py --source-ip ui_probe_input.png`，
+   7 min，q92）显示 `CAS_K=6 / TILE_HI=6` 把衣领/脸部提出发白描边（lap 97.2 多为假边缘过冲）；
+   降到 `TILE_HI=3.2`（CAS_K=6 不变）后 lap 40.6、零过冲、目视自然（`real_post.png`）。
+   而 `384×192` / `336×216` 在该真实人像上长出胡子、换成黄袍（身份漂移，`real_res.png`），故**生成工作点保持 360×192 / 2 步**。
+
+终验（`ui_probe.py` 真实帧 + `detection_mode=near` + q92 上下行）：门控 `score=0.28 / absent=53`、
+`passed -> editing starts`、无 `PERSON-GATE` reset、日志 0 错误；42 chunks / 329 帧，
+**27.59 fps**（gap 中位 0.282 s，dit 0.198–0.207 s、vae_dec 0.039–0.050 s、jpeg 0.008–0.029 s），
+输出帧 `live_real/f0320.jpg` 目视干净无白边。
+
 ## 使用
 
 运行时 Python：`C:/cuiarm/ComfyUI_windows_portable/python_embeded/python.exe`。
@@ -460,10 +485,11 @@ JOYOMNI_STATIC_TEXT_MODE=zero JOYOMNI_KVSTORE_APPROX=1 JOYOMNI_KVSTORE_APPROX_1S
 | `JOYOMNI_VAE_FUSED_NORM` | 1 | 1=NVRTC 融合 VAE RMSNorm(+swish)（fp32 数学/fp16 IO）；decode 172→104 ms、encode 93→51 ms、pseudo 21→13 ms，精度与 fp16 参考路径相同 |
 | `JOYOMNI_FUSED_KV` | 1 | 1=DiT 每层单个持久 `[pool\|img\|txt]` KV 缓冲，去掉每层每步 2 次 `torch.cat`（~47 ms/chunk）；与基线逐位一致 |
 | `JOYOMNI_UI_UPLINK_QUALITY` | 0.92 | 改写浏览器“上传清晰度-高/自动高”档的 JPEG 质量（原始硬编码 0.6） |
+| `JOYOMNI_UI_DOWNLINK_TIERS` | 60,85,92 | 改写浏览器“下传清晰度”三档 `Q_TIERS`（原始硬编码 `[20,40,60]`，连“自动”和“高”都只有 q60，会覆盖服务端 `--output-quality 92`）；默认空=保持原样 |
 | `JOYOMNI_POST_SCALE` | 2 | 输出端双三次放大倍数（1=关；2 时 360×192→720×384，576×336→1152×672） |
 | `JOYOMNI_POST_USM` | 70 | 输出链第一级 3x3 细粒度 USM 百分比（0=关；旧默认 45 偏软，80+ 单级会出现光晕） |
 | `JOYOMNI_POST_USM2` | 35 | 输出链第二级 5x5 中半径 USM 百分比（0=关；与第一级叠加后 lap_var 3.4→5.9–6.6） |
-| `JOYOMNI_POST_TILE_HI` | 6 | 分块自适应增益上限（0=关，退回全局 70/35 USM）。按块高频能量分配 USM 增益，平坦块不增强，避免全局锐化把平坦区噪声/压缩块放大成「塑料感」；与 CAS 门控联用 33 帧确定性 A/B：lap_var 111.1→206.5、平坦噪声 1.020→1.007、过冲 0 |
+| `JOYOMNI_POST_TILE_HI` | 3.2 | 分块自适应增益上限（0=关，退回全局 70/35 USM）。按块高频能量分配 USM 增益，平坦块不增强，避免全局锐化把平坦区噪声/压缩块放大成「塑料感」；第 26 轮真实摄像头帧 A/B 发现 HI=6 会把脸部/衣领提出发白描边，故降到 3.2（可选更激进档 6） |
 | `JOYOMNI_POST_TILE_LO` | 0 | 分块增益下限（平坦块保留的最小增益比例） |
 | `JOYOMNI_POST_TILE_BLOCKS` | 12 | 分块数（长宽各切 N 块，双线性羽化避免块边界） |
 | `JOYOMNI_POST_CAS` | 1 | 局部对比度自适应门控（0=关，退回纯分块增益）。在 12×12 块增益之上逐像素乘 3×3 灰度动态范围门 `rng/(rng+K/255)`，压制块内平坦处的 JPEG 噪声与孤立脉冲、保留真实边缘（AMD FidelityFX-CAS 思路） |

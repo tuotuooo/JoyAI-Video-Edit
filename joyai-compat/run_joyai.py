@@ -88,6 +88,10 @@ ENV = {
     "JOYOMNI_FUSED_KV": "1",
     # browser uplink JPEG quality tier ("高"/auto-high was 0.6)
     "JOYOMNI_UI_UPLINK_QUALITY": "0.92",
+    # browser downlink quality tiers: UI Q_TIERS=[20,40,60] capped even "auto"
+    # and "高" at q60, silently overriding --output-quality 92 in real sessions.
+    # Keep 60 as the network-degraded floor, make "中" 85 and "高"/auto 92.
+    "JOYOMNI_UI_DOWNLINK_TIERS": "60,85,92",
     # crisp enlargement before JPEG: 2x bicubic fp16 chain + two unsharp passes
     # (3x3 fine 70% + 5x5 medium-radius 35%); lap_var 3.4 -> ~6 on a 336x192
     # raw frame, i.e. the "soft" look of the 2-step/low-res preset is mostly a
@@ -103,7 +107,11 @@ ENV = {
     # lap_var 73.5(base) -> 111.3(tile 3.2) -> 206.5(CAS K=6, tile 6.0), i.e.
     # +181% vs global USM; flat-area noise 1.033 -> 1.007 (LOWER than baseline),
     # PSNR 37.6 dB vs tile-3.2, zero overshoot, no measurable FPS cost.
-    "JOYOMNI_POST_TILE_HI": "6",
+    # Round 26 real-UI A/B with a captured webcam frame: HI=6 over-sharpens
+    # real faces/collars into white halo outlines (lap_var 97.2 mostly fake
+    # edge overshoot), while HI=3.2 with the same CAS_K=6 stays crisp and
+    # natural (40.6, zero halo). Keep the higher HI=6 as an optional preset.
+    "JOYOMNI_POST_TILE_HI": "3.2",
     "JOYOMNI_POST_TILE_LO": "0",
     "JOYOMNI_POST_TILE_BLOCKS": "12",
     "JOYOMNI_POST_CAS": "1",
@@ -132,7 +140,15 @@ DEFAULT_ARGS = [
     "--face-gate-stable-frames", "12",
     "--face-gate-move-eps", "0.03",
     "--face-gate-settle-drift", "0.07",
-    "--kv-reset-frames", "1800",
+    # in-session presence tolerance: YuNet can briefly lose a face behind
+    # glasses glare / a nod. Default absent=12 (~16 frames at 32fps = 0.5s)
+    # immediately black-holds, then person_returned re-runs the startup gate
+    # and resets the KV session -> the character replacement visibly "drops".
+    # Lower the detector score and wait ~1.7s before black-hold / re-edit.
+    "--face-gate-score", "0.28",
+    "--presence-absent-frames", "40",
+    "--person-count-change-frames", "48",
+    "--kv-reset-frames", "3600",
     # clarity transport: MJPEG both ways (no x264 smearing) at high JPEG quality
     # (the UI's 20/40/60 tiers resolved to q60; 92 dB-vs-raw is ~+4 dB over 60 and
     # ~+8 dB over the h264 crf20 downlink the browser would otherwise pick)
