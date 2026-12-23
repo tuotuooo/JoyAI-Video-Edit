@@ -116,6 +116,16 @@ ENV = {
     "JOYOMNI_POST_TILE_BLOCKS": "12",
     "JOYOMNI_POST_CAS": "1",
     "JOYOMNI_POST_CAS_K": "6",
+    # Local character composite: keep the original sharp camera background and
+    # compute/paste only the detected person's ROI (diff mask + face prior +
+    # dedicated foreground USM). Set JOYOMNI_LOCAL_COMP=0 to roll back to the
+    # global CAS-gated tile-adaptive USM chain.
+    "JOYOMNI_LOCAL_COMP": "1",
+    "JOYOMNI_LOCAL_COMP_USM": "110",
+    "JOYOMNI_LOCAL_COMP_USM2": "35",
+    "JOYOMNI_LOCAL_COMP_DIFF_LO": "0.03",
+    "JOYOMNI_LOCAL_COMP_DIFF_HI": "0.11",
+    "JOYOMNI_LOCAL_COMP_PRIOR": "1",
 }
 
 DEFAULT_ARGS = [
@@ -227,7 +237,12 @@ def main() -> None:
     args = DEFAULT_ARGS + extra
     sys.argv = [str(ENTRY)] + args
     print("[compat] fast profile: native ATen ops + FP8 linear + CUDA Graph + NVRTC kernels")
-    print("[compat] quality preset: first-capture static text KV + 2-step + exact KV store + static FP8, 360x192 @30fps (2x post upscale + 2-pass CAS-gated tile-adaptive USM, MJPEG q92 both ways, VAE fp16)")
+    _post_desc = (
+        "2x post upscale + local character composite (sharp original background + foreground USM)"
+        if os.environ.get("JOYOMNI_LOCAL_COMP", "0") == "1"
+        else "2x post upscale + 2-pass CAS-gated tile-adaptive USM"
+    )
+    print(f"[compat] quality preset: first-capture static text KV + 2-step + exact KV store + static FP8, 360x192 @30fps ({_post_desc}, MJPEG q92 both ways, VAE fp16)")
     print(f"[compat] launch: {ENTRY} {' '.join(args)}")
     runpy.run_path(str(ENTRY), run_name="__main__")
 

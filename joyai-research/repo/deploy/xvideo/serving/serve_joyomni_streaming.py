@@ -1895,6 +1895,8 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                                 gate_state["settle_asz"] = None
                                 return _body_reason
                         if _center is not None:
+                            if os.environ.get("JOYOMNI_LOCAL_COMP", "0") == "1":
+                                session.face_prior = _center
                             _cx, _cy, _csz = _center
 
                             if _nf < 2 and abs(_cx - 0.5) > float(args.face_gate_center_margin):
@@ -1936,6 +1938,13 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                         _fresh = _tick == 0 or gate_state.get("absent_hold")
                         if _fresh:
                             _gfaces, _gfw, _gfh = _detect_gate_faces(frame, onnx_path=args.face_detector_onnx, score_thresh=fg_score)
+                            if _gfaces and os.environ.get("JOYOMNI_LOCAL_COMP", "0") == "1":
+                                _bf = max(_gfaces, key=lambda r: r[2] * r[3])
+                                session.face_prior = (
+                                    (_bf[0] + _bf[2] * 0.5) / _gfw,
+                                    (_bf[1] + _bf[3] * 0.5) / _gfh,
+                                    min(_bf[2], _bf[3]) / min(_gfw, _gfh),
+                                )
                             gate_state["face_unavailable"] = full_body_detection and _gfaces is None
                             gate_state["face_last"] = (_gfaces is not None or not full_body_detection) and _face_present_from(
                                 _gfaces, _gfw, _gfh,

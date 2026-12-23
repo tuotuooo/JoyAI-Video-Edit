@@ -41,6 +41,11 @@
   `JOYOMNI_POST_TILE_HI=3.2`、`JOYOMNI_POST_TILE_LO=0`、`JOYOMNI_POST_TILE_BLOCKS=12`、
   `JOYOMNI_POST_CAS=1`、`JOYOMNI_POST_CAS_K=6`（12×12 分块自适应增益 + 3×3 局部对比度门控，
   `JOYOMNI_POST_CAS=0` 退回纯分块增益，`JOYOMNI_POST_TILE_HI=0` 一键退回全局 USM）；
+  局部角色替换默认开启 `JOYOMNI_LOCAL_COMP=1`（`JOYOMNI_LOCAL_COMP_USM=110`、`_USM2=35`、
+  `_DIFF_LO=0.03`、`_HI=0.11`、`_PRIOR=1`）：只用已有 YuNet 人脸中心圈出人物 ROI，在 ROI 内计算
+  输入/输出差异软掩膜 + 实心脸部 core 并做前景 CAS 门控 USM，**背景保持原始摄像头 2x 放大逐位不变**、
+  不参与重绘/锐化；真实摄像头帧 + 动漫参考 A/B：背景平均绝对差 2.99→0.04、人物区 lap_var
+  137.9→216.8（+57%），实测 25.28 fps（`JOYOMNI_LOCAL_COMP=0` 一键退回全局 CAS 分块 USM）；
   启动日志会打印 `img=fp8 (40/40), txt=fp8 (40/40)`、`STATIC-TEXT cached txt KV ...`
   （chunk 0 结束后还有 `STATIC-TEXT captured real txt KV from chunk0: ...`）、
   `#####[GRAPH] captured whole-chunk graph ... (approx_kvstore=0, fused_kv=1)`。
@@ -494,6 +499,11 @@ JOYOMNI_STATIC_TEXT_MODE=zero JOYOMNI_KVSTORE_APPROX=1 JOYOMNI_KVSTORE_APPROX_1S
 | `JOYOMNI_POST_TILE_BLOCKS` | 12 | 分块数（长宽各切 N 块，双线性羽化避免块边界） |
 | `JOYOMNI_POST_CAS` | 1 | 局部对比度自适应门控（0=关，退回纯分块增益）。在 12×12 块增益之上逐像素乘 3×3 灰度动态范围门 `rng/(rng+K/255)`，压制块内平坦处的 JPEG 噪声与孤立脉冲、保留真实边缘（AMD FidelityFX-CAS 思路） |
 | `JOYOMNI_POST_CAS_K` | 6 | CAS 门控半响应阈值（以 0–255 灰度动态范围计，越小越激进） |
+| `JOYOMNI_LOCAL_COMP` | 1 | 局部角色替换（默认 1；0=退回原全局 CAS 分块 USM 链）。仅对已有 YuNet 人脸中心圈出的头肩 ROI 实时计算输入/输出差异软掩膜 + 实心脸部 core，把生成结果中的人物贴回原始摄像头 2x 放大画面，并对人物区单独做增强 USM；ROI 外的背景逐位不动，不重绘也不锐化 |
+| `JOYOMNI_LOCAL_COMP_USM` / `_USM2` | 110 / 35 | 仅作用于人物区的前景 3×3 / 5×5 USM 百分比（带 3×3 CAS 门控），背景完全不锐化 |
+| `JOYOMNI_LOCAL_COMP_DIFF_LO` / `_HI` | 0.03 / 0.11 | 输入与输出差异转掩膜的归一化阈值区间（[0,1] 空间） |
+| `JOYOMNI_LOCAL_COMP_PRIOR` | 1 | 是否用已有 YuNet 人脸中心构造头+躯干软先验与实心脸部 core（防止原眼镜/眼睛透出） |
+| `JOYOMNI_LOCAL_COMP_DEBUG` | 0 | 1=首个 chunk 导出 `joyai-compat/local_comp_debug/{src,gen,mask,comp}.png` 供对齐诊断 |
 | `JOYOMNI_SIGMA_SHIFT` | 空 | 覆盖 flow-matching 的 `sd3_time_shift` shift（训练值 5.159）。不改步数、不增前向；1 = 均匀 sigma（社区 `sgm_uniform` 思路），越小则末步噪声起点越低、跨度越小 |
 | `JOYOMNI_SIGMAS` | 空 | 显式指定 `num_inference_steps+1` 个降序 sigma（须 1 开头、0 结尾），优先级高于 `JOYOMNI_SIGMA_SHIFT`；用于精细扫 SNR 落点 |
 | `JOYOMNI_STREAM_PRIORITY` | 空 | 给所有阶段 CUDA stream 指定同一优先级（默认只把 DiT 提到 -1）；实测对 384×216 的 nvJPEG 同步抖动无明显收益，仅作排查开关 |

@@ -114,6 +114,34 @@ def _run_vae_graph(key: Any, fn, x: torch.Tensor) -> torch.Tensor:
     graph.replay()
     return static_out.clone()
 
+_LOCAL_COMP_KERNEL_CACHE: dict[tuple, dict[str, torch.Tensor]] = {}
+
+
+def _local_comp_kernels(device: torch.device, channels: int) -> dict[str, torch.Tensor]:
+    key = (str(device), channels)
+    cached = _LOCAL_COMP_KERNEL_CACHE.get(key)
+    if cached is not None:
+        return cached
+    f16 = torch.float16
+    k1 = torch.tensor(
+        [[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]], device=device, dtype=f16
+    ).view(1, 1, 3, 3) / 16.0
+    k2 = torch.tensor(
+        [[1.0, 4.0, 6.0, 4.0, 1.0], [4.0, 16.0, 24.0, 16.0, 4.0],
+         [6.0, 24.0, 36.0, 24.0, 6.0], [4.0, 16.0, 24.0, 16.0, 4.0],
+         [1.0, 4.0, 6.0, 4.0, 1.0]],
+        device=device, dtype=f16,
+    ).view(1, 1, 5, 5) / 256.0
+    cached = {
+        "blur9": torch.ones((1, 1, 9, 9), device=device, dtype=f16) / 81.0,
+        "blur7": torch.ones((1, 1, 7, 7), device=device, dtype=f16) / 49.0,
+        "usm3": k1.repeat(channels, 1, 1, 1),
+        "usm5": k2.repeat(channels, 1, 1, 1),
+    }
+    _LOCAL_COMP_KERNEL_CACHE[key] = cached
+    return cached
+
+
 @dataclass(frozen=True)
 class _ProfileTimer:
     wall_start: float
@@ -175,6 +203,7 @@ class _ChunkJob:
     total_started: float
     frozen_anchor_id: int | None = None
     valid_count: int | None = None
+    face_prior: tuple[float, float, float] | None = None
 
 @dataclass
 class _EncodedChunk:
@@ -1652,6 +1681,7 @@ class JoyOmniV2VStreamingSession:
             total_started=time.perf_counter(),
             frozen_anchor_id=frozen_anchor_id,
             valid_count=valid_count,
+            face_prior=getattr(self, "face_prior", None),
         )
         self._set_debug_state("submit", "put_encode", chunk_idx)
 
@@ -1862,6 +1892,8 @@ class JoyOmniV2VStreamingSession:
                         decoded.decoded_pixels,
                         profile=decoded.job.profile,
                         chunk_idx=decoded.job.chunk_idx,
+                        source_frames=decoded.job.source_frames,
+                        face_prior=decoded.job.face_prior,
                     )
 
                 n_out = len(packed)
@@ -2083,19 +2115,164 @@ class JoyOmniV2VStreamingSession:
         del prev_pixels, pseudo_enc, pseudo_latent
 
     @torch.no_grad()
+    def _local_composite_pixels(
+        self,
+        frames_chw: torch.Tensor,
+        decoded_pixels: torch.Tensor,
+        source_frames: list[Image.Image],
+        *,
+        face_prior: tuple[float, float, float] | None,
+    ) -> torch.Tensor:
+        """Keep original sharp camera background; paste only the character region.
+
+        The mask is derived from a smoothed pixel difference between the DiT
+        output and the input frame at native resolution, constrained by a soft
+        head+torso prior from the (already-computed) YuNet face center; a solid
+        face core prevents original glasses/eyes bleeding through the swapped
+        face. All work is fp16 on the postprocess GPU stream. Default off ->
+        bit-identical to the global postprocess path.
+        """
+        import numpy as np
+
+        _pc = torch.nn.functional
+        dev = frames_chw.device
+        t, c, h2, w2 = frames_chw.shape
+        g = decoded_pixels
+        while g.dim() == 5:
+            g = g[0]
+        g = g.permute(1, 0, 2, 3)
+        _, _, h, w = g.shape
+        src_list = []
+        for i in range(t):
+            im = source_frames[i] if i < len(source_frames) else source_frames[-1]
+            if im.size != (w, h):
+                im = im.resize((w, h), Image.BILINEAR)
+            src_list.append(np.asarray(im.convert("RGB"), dtype=np.uint8))
+        src = (
+            torch.from_numpy(np.stack(src_list, axis=0))
+            .to(device=dev, dtype=torch.float16)
+            .permute(0, 3, 1, 2)
+            .div_(255.0)
+        )
+        gen = g.to(device=dev, dtype=torch.float16).mul_(0.5).add_(0.5).clamp_(0, 1)
+
+        _k = _local_comp_kernels(dev, c)
+        _use_prior = face_prior is not None and float(
+            os.environ.get("JOYOMNI_LOCAL_COMP_PRIOR", "1") or 1
+        ) > 0
+        # Only the detected person's ROI is computed; everything outside stays
+        # bit-identical to the 2x bicubic enlargement of the original input.
+        if _use_prior:
+            cx, cy, csz = [float(v) for v in face_prior]
+            aspect = w / float(h)
+            x0 = max(0, int((cx - 2.60 * csz / aspect) * w) & ~1)
+            x1 = min(w, (int((cx + 2.60 * csz / aspect) * w) + 2) & ~1)
+            y0 = max(0, int((cy - 1.60 * csz) * h) & ~1)
+            y1 = min(h, (int((cy + 2.60 * csz) * h) + 2) & ~1)
+        else:
+            x0, y0, x1, y1 = 0, 0, w, h
+        sx, sy = max(1, w2 // w), max(1, h2 // h)
+        rx0, ry0, rx1, ry1 = x0 * sx, y0 * sy, x1 * sx, y1 * sy
+        rw, rh = x1 - x0, y1 - y0
+        r2w, r2h = rx1 - rx0, ry1 - ry0
+
+        bg = _pc.interpolate(src, size=(h2, w2), mode="bicubic", align_corners=False)
+        fg_full = frames_chw.to(torch.float16).div_(255.0)
+        bg_r = bg[:, :, ry0:ry1, rx0:rx1]
+        fg_r = fg_full[:, :, ry0:ry1, rx0:rx1]
+        src_r = src[:, :, y0:y1, x0:x1]
+        gen_r = gen[:, :, y0:y1, x0:x1]
+
+        d = (gen_r - src_r).abs().mean(dim=1, keepdim=True)
+        d = _pc.conv2d(_pc.conv2d(d, _k["blur9"], padding=4), _k["blur9"], padding=4)
+        _lo = float(os.environ.get("JOYOMNI_LOCAL_COMP_DIFF_LO", "0.03") or 0.03)
+        _hi = float(os.environ.get("JOYOMNI_LOCAL_COMP_DIFF_HI", "0.11") or 0.11)
+        m = ((d - _lo) / (_hi - _lo + 1e-6)).clamp_(0, 1)
+        del d, gen_r, src_r, gen, src
+
+        if _use_prior:
+            xs = torch.linspace(x0 / float(w), x1 / float(w), rw, device=dev, dtype=torch.float16).view(1, 1, 1, rw)
+            ys = torch.linspace(y0 / float(h), y1 / float(h), rh, device=dev, dtype=torch.float16).view(1, 1, rh, 1)
+            hrx, hry = max(2.20 * csz / aspect, 0.04), max(1.40 * csz, 0.04)
+            trx, try_ = max(1.70 * csz / aspect, 0.05), max(1.10 * csz, 0.05)
+            head = (1.20 - (((xs - cx) / hrx) ** 2 + ((ys - (cy - 0.04 * csz)) / hry) ** 2).sqrt()).clamp_(0, 1)
+            torso = (1.20 - (((xs - cx) / trx) ** 2 + ((ys - (cy + 1.20 * csz)) / try_) ** 2).sqrt()).clamp_(0, 1)
+            # Solid face core: skin/hair inside the detected face box always
+            # comes from the generated character, even if tones match the input.
+            crx, cry = max(0.95 * csz / aspect, 0.02), max(0.95 * csz, 0.02)
+            core = (1.0 - (((xs - cx) / crx) ** 2 + ((ys - cy) / cry) ** 2).sqrt()).clamp_(0, 1)
+            m = torch.maximum(m * torch.maximum(head, torso), core * 0.95)
+            del xs, ys, head, torso, core
+
+        m = _pc.conv2d(_pc.conv2d(m, _k["blur7"], padding=3), _k["blur7"], padding=3)
+        m2 = _pc.interpolate(m, size=(r2h, r2w), mode="bilinear", align_corners=False)
+        del m
+
+        _usm = float(os.environ.get("JOYOMNI_LOCAL_COMP_USM", "110") or 0)
+        _usm2 = float(os.environ.get("JOYOMNI_LOCAL_COMP_USM2", "35") or 0)
+        _cas_k = float(os.environ.get("JOYOMNI_POST_CAS_K", "6") or 6)
+        if _usm > 0 or _usm2 > 0:
+            _gray = fg_r.mean(dim=1, keepdim=True)
+            _rng = (_pc.max_pool2d(_gray, 3, 1, 1) + _pc.max_pool2d(-_gray, 3, 1, 1)) * 255.0
+            _gate = _rng / (_rng + _cas_k)
+            del _rng, _gray
+            if _usm > 0:
+                _b1 = _pc.conv2d(fg_r, _k["usm3"], padding=1, groups=c)
+                fg_r = fg_r + (_usm / 100.0) * _gate * (fg_r - _b1)
+            if _usm2 > 0:
+                _b2 = _pc.conv2d(fg_r, _k["usm5"], padding=2, groups=c)
+                fg_r = fg_r + (_usm2 / 100.0) * _gate * (fg_r - _b2)
+            del _gate
+
+        comp = bg.clone()
+        comp[:, :, ry0:ry1, rx0:rx1] = bg_r * (1.0 - m2) + fg_r * m2
+        if _use_prior and not getattr(self, "_lc_prior_logged", False):
+            self._lc_prior_logged = True
+            print(f"#####[LOCAL-COMP] face_prior active={face_prior} roi=({x0},{y0},{x1},{y1})", flush=True)
+        if (os.environ.get("JOYOMNI_LOCAL_COMP_DEBUG", "0") == "1"
+                and not getattr(self, "_lc_debug_done", False)
+                and (_use_prior or getattr(self, "chunk_idx", 0) > 6)):
+            self._lc_debug_done = True
+            try:
+                from pathlib import Path as _P
+                _dp = _P(__file__).resolve().parents[5] / "joyai-compat" / "local_comp_debug"
+                _dp.mkdir(parents=True, exist_ok=True)
+                _mask_full = torch.zeros_like(bg[:, :1])
+                _mask_full[:, :, ry0:ry1, rx0:rx1] = m2
+                for _name, _tensor in [
+                    ("src", bg), ("gen", fg_full),
+                    ("mask", _mask_full.repeat(1, 3, 1, 1)), ("comp", comp),
+                ]:
+                    _arr = (_tensor[0].clamp_(0, 1).mul_(255.0).add_(0.5)).to(torch.uint8).permute(1, 2, 0).cpu().numpy()
+                    Image.fromarray(_arr).save(_dp / f"{_name}.png")
+                print(f"#####[LOCAL-COMP] debug dumped to {_dp}; prior={face_prior} roi=({x0},{y0},{x1},{y1}) "
+                      f"mask_cov={float((m2[0, 0] > 0.5).float().mean()):.3f}", flush=True)
+            except Exception as _exc:  # noqa: BLE001
+                print(f"#####[LOCAL-COMP] debug dump failed: {_exc!r}", flush=True)
+
+        return (comp.clamp_(0, 1).mul_(255.0).add_(0.5)).to(torch.uint8).contiguous()
+
+    @torch.no_grad()
     def _pack_decoded_pixels(
         self,
         decoded_pixels: torch.Tensor,
         *,
         profile: dict[str, Any] | None = None,
         chunk_idx: int,
+        source_frames: list[Image.Image] | None = None,
+        face_prior: tuple[float, float, float] | None = None,
     ) -> list[bytes]:
         post_device = self.postprocess_device
+        # env-gated local character composite (default off): keep the sharp
+        # original camera background, paste only the generated character region
+        # with dedicated foreground sharpening. Global USM is bypassed in this
+        # mode so the background is never re-sharpened or re-rendered.
+        _local_comp = os.environ.get("JOYOMNI_LOCAL_COMP", "0") == "1" and bool(source_frames)
         # env-gated output post-process (default off): integer upscale + unsharp
         # masks in float [0,1] space before JPEG encoding -> crisper enlargement
         _post_scale = float(os.environ.get("JOYOMNI_POST_SCALE", "1") or 1)
-        _post_usm = float(os.environ.get("JOYOMNI_POST_USM", "0") or 0)
-        _post_usm2 = float(os.environ.get("JOYOMNI_POST_USM2", "0") or 0)
+        _post_usm = 0.0 if _local_comp else float(os.environ.get("JOYOMNI_POST_USM", "0") or 0)
+        _post_usm2 = 0.0 if _local_comp else float(os.environ.get("JOYOMNI_POST_USM2", "0") or 0)
         frames_chw = None
         if _post_scale > 1 or _post_usm > 0 or _post_usm2 > 0:
             # Fast fp16 chain directly on the decoded tensor: avoids the old
@@ -2117,7 +2294,7 @@ class JoyOmniV2VStreamingSession:
             # local-information enhancement: a global USM amplifies JPEG noise
             # in smooth areas (plastic/waxy look) while ringing at strong edges.
             # Default off -> bit-identical to the plain two-pass USM path.
-            _tile_hi = float(os.environ.get("JOYOMNI_POST_TILE_HI", "0") or 0)
+            _tile_hi = 0.0 if _local_comp else float(os.environ.get("JOYOMNI_POST_TILE_HI", "0") or 0)
             _gain = 1.0
             if _tile_hi > 0:
                 _tile_lo = float(os.environ.get("JOYOMNI_POST_TILE_LO", "0") or 0)
@@ -2141,7 +2318,7 @@ class JoyOmniV2VStreamingSession:
             # a 12x12 tile gain is coarse and still sharpens flat patches inside
             # a textured tile. 3x3 dynamic range suppresses isolated JPEG noise
             # while keeping true edges/texture. Default off -> bit-identical.
-            _cas = float(os.environ.get("JOYOMNI_POST_CAS", "0") or 0)
+            _cas = 0.0 if _local_comp else float(os.environ.get("JOYOMNI_POST_CAS", "0") or 0)
             if _cas > 0:
                 _cas_k = float(os.environ.get("JOYOMNI_POST_CAS_K", "6") or 6)
                 _gray = _x.mean(dim=1, keepdim=True)
@@ -2183,6 +2360,11 @@ class JoyOmniV2VStreamingSession:
             )
             frames_chw = frames_u8.permute(0, 3, 1, 2).contiguous()
             del chunk_decoded, frames_u8
+
+        if _local_comp:
+            frames_chw = self._local_composite_pixels(
+                frames_chw, decoded_pixels, source_frames, face_prior=face_prior
+            )
 
         if self.runtime.lossless_output or self.settings.output_codec == "h264":
             return list(frames_chw.permute(0, 2, 3, 1).cpu().numpy())
