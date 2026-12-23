@@ -32,6 +32,7 @@ CKPT = DEPLOY / "deps" / "checkpoints"
 DIT_CKPT = CKPT / "JoyAI-Video-Edit" / "dit" / "joyai_video_edit_dit_1101_face++.pth"
 VAE_CKPT = CKPT / "JoyAI-Video-Edit" / "vae"
 TEXT_CKPT = CKPT / "MiMo-VL-7B-RL-2508"
+RECORD_DIR = HERE / "recordings"
 
 # 嵌入式 Python 忽略 PYTHONPATH,必须显式注入 sys.path(spawn 子进程会重新导入本模块)
 sys.path.insert(0, str(SHIM))
@@ -182,6 +183,14 @@ DEFAULT_ARGS = [
     "--output-quality", "95",
     "--downlink-codec", "mjpeg",
     "--uplink-codec", "mjpeg",
+    # Enable server-side recording so imported video / camera edits can be
+    # finalized and downloaded from the UI. Without --record-dir the client
+    # sends finalize_recording and gets "Recording is not enabled" instead of
+    # a result. File-source sessions automatically record near-lossless crf8;
+    # live camera sessions use a high-bitrate libx264 MP4.
+    "--record-dir", str(RECORD_DIR),
+    "--record-codec", "libx264",
+    "--record-bitrate", "16000000",
     "--device", "cuda:0",
     "--vae-encode-device", "cuda:0",
     "--vae-decode-device", "cuda:0",
@@ -239,6 +248,7 @@ def apply_compat_env() -> None:
 
 def main() -> None:
     apply_compat_env()
+    RECORD_DIR.mkdir(parents=True, exist_ok=True)
     if not ENTRY.is_file():
         raise SystemExit(f"JoyAI entry point not found: {ENTRY}")
 

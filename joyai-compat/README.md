@@ -447,6 +447,11 @@ C:/cuiarm/ComfyUI_windows_portable/python_embeded/python.exe C:/Users/asus/WorkB
 默认：`http://127.0.0.1:8081/`，**360×192**（宽高须为 24 的倍数；456–528×288 等尺寸模型会跑偏），**2 步**，精确 KV store，
 `JOYOMNI_STATIC_TEXT_MODE=first`，输出节奏 30 fps（live 实测 **26.4 fps**，前端基本不丢帧），无 prompt enhancement；
 输出端 2x 放大+两级 USM → 浏览器收到 720×384 的 MJPEG q92（上行 MJPEG q0.92）。
+
+服务端录制默认开启：`--record-dir joyai-compat/recordings`、`--record-codec libx264`、`--record-bitrate 16000000`。
+前端导入视频或摄像头编辑结束后会发 `finalize_recording` 并调用 `/download_last` 获取 MP4；若缺 `--record-dir`，
+右侧结果区会报 `Recording is not enabled (--record-dir is unset)`。文件导入会话自动用近无损 crf8 录制，
+结果保存在 `recordings/<时间戳>_<id>/output_0000.mp4`。
 额外参数会**追加**在默认参数之后，因此只传一个 flag 即可覆盖：
 
 ```
