@@ -65,4 +65,7 @@ joyai-compat/*.ptx
 joyai-compat/*.json
 joyai-compat/*.log
 *.zip
+# Release binaries are explicitly versioned under releases/
+!releases/*.zip
+!releases/*.exe
 
