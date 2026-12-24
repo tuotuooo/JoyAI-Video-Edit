@@ -25,7 +25,11 @@ EVIDENCE = [
 
 def main() -> None:
     DIST.mkdir(exist_ok=True)
-    tracked = [p for p in subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0") if p]
+    # Exclude release binaries (zip-in-zip recursion) and workspace-private .workbuddy data.
+    tracked = [
+        p for p in subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0")
+        if p and not p.startswith(("releases/", ".workbuddy/"))
+    ]
     extra = []
     if EXE.is_file():
         extra.append((EXE, "dist/JoyAI-Video-Edit.exe"))
