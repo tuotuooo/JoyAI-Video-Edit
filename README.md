@@ -15,7 +15,7 @@
 
 ## 快速部署手册
 
-> 详细版与验收清单见 [DEPLOY.md](DEPLOY.md)；踩坑与一键回退见 [PITFALLS.md](PITFALLS.md)。
+> 详细版与验收清单见 [DEPLOY.md](DEPLOY.md)；踩坑与一键回退见 [PITFALLS.md](PITFALLS.md)；已有 U 盘离线备份时按 [BACKUP.md](BACKUP.md) 还原，免重新下载权重。
 
 ### 前提（必须自备）
 
@@ -114,6 +114,7 @@ python joyai-compat/bench_ws.py --fps 30 --seconds 20 --warmup 2 --jitter 2
 | `releases/JoyAI-Video-Edit.exe` | 渐变色 logo 桌面一键启动器（8,235,203 B，SHA256 `2b1cc95e4def8b9e0a497534e7f26c570aa7ace0a1ada6fb42acdbe10c20775b`） |
 | `releases/JoyAI-Video-Edit-v1.0-maxmax.zip` | 完整源码 / 文档 / exe / 证据图归档（校验和见 `releases/SHA256SUMS.txt`） |
 | `releases/SHA256SUMS.txt` | 以上成品校验和 |
+| [BACKUP.md](BACKUP.md) | U 盘离线备份清单（权重/环境/成品路径、体积、拷贝与恢复步骤） |
 | [DEPLOY.md](DEPLOY.md) | 从零复刻部署指南与验收清单 |
 | [ENVIRONMENT.md](ENVIRONMENT.md) | 运行环境、权重、启动方式与性能基线 |
 | [PITFALLS.md](PITFALLS.md) | 踩坑记录与一键回退 |
