@@ -14,7 +14,9 @@
 | OS / Python | Windows 11 ARM64，Python 3.14.8 | 否 | 见下方「Python 环境」 |
 | PyTorch | `2.16.0.dev20261026+cu134`（ARM64 专用 wheel） | 否 | ARM64 win 无 PyPI wheel |
 | 模型权重 | DiT 31.0 GB + VAE 1.5 GB + MiMo 15 GB（+ 可选 Qwen 20 GB） | 否 | `download_weights.py` 从 hf-mirror 拉取，支持断点续传 |
-| YuNet 人脸模型 | `face_detection_yunet_2023mar.onnx`（232 KB） | **是** | 已入库并随发布包分发，人脸门禁与面部 ROI 必需 |
+| YuNet 人脸模型 | `face_detection_yunet_2023mar.onnx`（~0.23 MB） | **是** | 已入库并随发布包分发，人脸门禁与面部 ROI 必需 |
+
+**实测磁盘预算**：embedded Python 环境 `4.1 GB`；权重目录 DiT+VAE `32 GB`、MiMo `16 GB`、Qwen `21 GB`（`--skip-qwen` 可省）、YuNet `~0.23 MB`。合计约 **73 GB**（`--skip-qwen` 约 **53 GB**），另留若干 GB 给录制与日志。
 
 ### Python 环境（最大的硬门槛）
 
