@@ -1,0 +1,40 @@
+# JoyAI-Video-Edit — v1.0-maxmax 发布说明
+
+**一句话**：全 bf16、全输出、无量化、无虚影的实时视频角色替换服务，配渐变色 logo 桌面一键启动器；
+动态靠无损调度与帧缓存，静态靠缓存命中 + 渐进高保真，画质不降。
+
+## 交付物清单
+
+| 交付物 | 路径 | 说明 |
+|---|---|---|
+| 桌面启动器 | `dist/JoyAI-Video-Edit.exe` / 桌面同名文件 | 7.9 MB，PyInstaller onefile win_arm64，内嵌 7 尺寸渐变 ICO |
+| 渐变 logo | `joyai-compat/assets/joyai_gradient_logo.png` / `.ico` | 紫→蓝→青绿渐变 + 白色视频播放符号，网页 favicon 同款 |
+| 启动入口 | `joyai-compat/run_joyai.py`、`launcher.py` | 默认 maxmax 档 + 环境变量覆盖 |
+| 核心服务 | `joyai-research/repo/deploy/xvideo/serving/{serve_joyomni_streaming,joyomni_streaming,graph_runner}.py` | 流式会话、帧缓存、后处理、CUDA Graph |
+| 前端页面 | `joyai-research/repo/deploy/static/index.html` | 上行 q0.95、下行 60/85/95 档、内嵌渐变 favicon |
+| 加速内核 | `joyai-compat/{native_ops,fused_kernels,nvrtc_rt}.py`、`shim/` | 融合 ATen/NVRTC 内核、QKV scatter |
+| 文档 | `README.md`、`ENVIRONMENT.md`、`PITFALLS.md`、`RELEASE_NOTES.md` | 45+ 轮进度、环境清单、踩坑与回退 |
+| 工具 | `download_weights.py`、`bench_ws.py`、`quality_steps_probe.py`、`profile_ops.py`、`doctor.py` | 权重下载与验证/剖析 |
+
+模型权重（约 69 GB）不入库，由 `download_weights.py` 从 hf-mirror 下载。
+
+## 当前画质与性能
+
+- 生成 624×360，全 bf16 DiT，2 步，精确 KV store，`first` 静态文本，VAE fp16；2× bicubic → 1248×720，MJPEG q95
+- 动态逐帧：**8.4–9.3 fps**（3D 引擎 95–98%，56 TFLOPS，已触硬件算力上限）
+- 静止画面：**约 25 fps**（上行 24 fps 封顶），缓存命中后 fp32 bicubic + 限幅细节 + q98，**零 DiT/VAE 重算**
+- 静态 + ±2/±4 摄像头噪点：24.82 / 24.04 fps；眨眼（局部动作）正确拒绝缓存
+- 面部细节：全局限幅 USM 0.35(±2) + 人脸 ROI 0.9(±4)，面部梯度 +15%，无光晕
+- 显存：CUDA 视角 61.9 / 109.7 GiB，nvidia-smi 视角 46.8 / 64 GiB；容量有余量，瓶颈是算力
+
+## 进度主线（按提交）
+
+`7d8d2f4` 全 bf16 maxmax 基线 → `aa9a86a` / `1e8ac51` 逐位无损调度（VAE 融合范数、融合 KV、direct commit、skip store tail、QKV scatter）→ `9efb3e7` 帧缓存 + `maxmax/exact/recompute` 命名档位 → `2d5319f` 静态渐进高保真 → `22c9aa5` 录制与下载修复 → `930ff22` 无光晕面部限幅增强 → `3f672aa` 渐变 logo 桌面启动器
+
+## 版本管理策略
+
+1. **单主线**：`main` 线性提交，所有正式改动都落在同一份代码上，不维护多套画质分支
+2. **配置即档位**：50 余个开关集中在 `run_joyai.py` 的 `ENV`，`os.environ.setdefault` 保证外部环境变量可覆盖；命令行可覆盖单项参数
+3. **实验不入库**：所有被否决方向（FP8、局部合成、USM/CAS、分辨率放大、多噪声平均等）先走离线 A/B 探针，仅在 `README.md` / `PITFALLS.md` 留结论，开关默认 `0`
+4. **一键回退**：每个新特性都有对应环境变量，详见 `PITFALLS.md` 回退总表
+5. **权重与产物隔离**：模型权重、录制视频、探针中间产物、日志全部由 `.gitignore` 排除，仓库只保留可复现源码与文档

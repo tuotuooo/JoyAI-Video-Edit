@@ -1,0 +1,29 @@
+# JoyAI-Video-Edit 运行环境依赖（Windows 11 ARM64 / Python 3.14.8 / CUDA 13.4）
+# 注意：torch / numpy / pillow / scipy / av 等 ARM64 专用 wheel 不在 PyPI，
+# 需使用 ComfyUI_windows_portable 自带 embedded Python，或自行准备对应 win_arm64 wheel。
+torch==2.16.0.dev20261026+cu134
+torchvision==0.30.0.dev20261026+cu134
+torchaudio==2.11.0.dev20261026+cu134
+numpy==2.5.4
+pillow==13.0.0
+scipy==1.18.1
+av==19.0.2
+opencv-python-headless==5.1.0.95
+einops==0.8.2
+safetensors==0.8.0
+transformers==5.21.0
+diffusers==0.37.1
+accelerate==1.15.0
+peft==0.21.2
+fastapi==0.117.1
+uvicorn==0.37.0
+websockets==16.0
+starlette==0.48.0
+httpx==0.28.1
+huggingface_hub==1.33.0
+imageio-ffmpeg==0.6.0
+loguru==0.7.3
+# 仅用于重新打包桌面启动器 exe
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.11
+pywin32-ctypes==0.2.3
