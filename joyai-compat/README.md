@@ -714,3 +714,22 @@ Live 实测（624×360 / 2 步 / 全 bf16 → 1248×720）：静态 24.77 fps（
 `JOYOMNI_BOUNDED_SHARP=0` 可一键回到增强前。文件导入会话（`source=file`）不向 WebSocket 发送预览帧，
 而是把 numpy 帧写入 `recordings/<rec>/output_0000.mp4`（crf8 近无损）供 `/download_last` 下载；
 `quality_steps_probe.py` 可直接重放录制输入并导出实际下载帧用于 A/B。
+
+## 桌面一键启动 exe（渐变色 logo）
+
+- 桌面程序：`C:/Users/asus/Desktop/JoyAI-Video-Edit.exe`（7.9 MB，PyInstaller 6.22.3 / Windows ARM64 bootloader，
+  内嵌 7 尺寸渐变色 ICO：紫 → 蓝 → 青绿圆角图标 + 白色播放/视频帧符号）。
+- 源文件：`launcher.py`（纯标准库，Win32 GDI 渐变启动窗口 + 进度条）、`assets/make_logo.py`（logo 生成脚本，
+  产出 `joyai_gradient_logo.png` / `.ico` / `_64.png`）。前端 `index.html` 也嵌入了同款 64px 渐变 favicon。
+- 行为：双击后若 `127.0.0.1:8081/health` 已就绪则直接打开浏览器；否则以隐藏进程启动
+  `run_joyai.py`（嵌入 Python `C:/cuiarm/ComfyUI_windows_portable/python_embeded/python.exe`，
+  自动去除 HTTP(S) 代理），渐变窗口显示加载进度，就绪后打开 `http://127.0.0.1:8081/`。
+  服务日志写入 `launcher_server.log`，异常写入 `launcher_error.log`。
+- 可覆盖路径：`JOYAI_PROJECT_ROOT`、`JOYAI_PYTHON`；命令行 `--no-browser` 仅用于无头验证。
+- 重新打包命令：
+  ```
+  python -m PyInstaller --noconfirm --clean --onefile --noconsole \
+    --icon "<abs>/assets/joyai_gradient_logo.ico" --name "JoyAI-Video-Edit" \
+    --distpath "C:/Users/asus/Desktop" --workpath build_launcher --specpath build_launcher launcher.py
+  ```
+- 已验证：停掉 8081 后由桌面 exe 冷启动 → 模型加载完成 → `/health` 200、`record_enabled: true`、日志 0 ERROR。
