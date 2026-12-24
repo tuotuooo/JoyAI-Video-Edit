@@ -54,7 +54,7 @@ env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy \
   "<PYTHON_EXE>" run_joyai.py
 ```
 
-或双击 `dist/JoyAI-Video-Edit.exe`（也可复制到 `<ROOT>` 旁）。若新机器上路径不同，在 exe 同目录放 `joyai.env`：
+或双击 `releases/JoyAI-Video-Edit.exe`（本地也有 `dist/` 与桌面同名文件，可复制到 `<ROOT>` 旁）。若新机器上路径不同，在 exe 同目录放 `joyai.env`：
 
 ```ini
 JOYAI_PROJECT_ROOT=D:\apps\JoyAI-Video-Edit-v1.0-maxmax
