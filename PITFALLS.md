@@ -38,6 +38,9 @@
 | 多轮重启出现 8081 端口冲突 / 旧后台任务 failed | 旧进程仍监听 8081 | 启动前按 netstat 找到 PID 并 `taskkill //PID <pid> //F`；任务通知多为旧残留，以 `/health` 为准 |
 | 本地代理导致镜像或 localhost 请求 502 | 系统代理拦截 | 命令前加 `env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy`；权重走 `hf-mirror.com` |
 | 桌面 exe 启动的服务在自动化任务结束后被清理 | 后台任务进程树回收 | 由用户双击桌面图标启动最稳定；或保持启动它的 shell 存活 |
+| 换机/换目录后桌面 exe 找不到项目和 Python | `launcher.py` 默认路径写死在本机 | 在 exe 同目录放 `joyai.env` 写 `JOYAI_PROJECT_ROOT` / `JOYAI_PYTHON`，启动器会自动发现，无需重打包 |
+| 照 `run_server.sh` 部署结果和本档完全不同 | 上游脚本默认 840×480 + FP8 + Qwen PE | 唯一入口是 `joyai-compat/run_joyai.py`；见 `DEPLOY.md` |
+| 在 x86 空白机器上 `pip install -r requirements.txt` 失败 | torch/av/numpy 等 win_arm64 wheel 不在 PyPI | 使用 ComfyUI Windows ARM64 portable 的 `python_embeded` 环境 |
 
 ## 回退总表
 

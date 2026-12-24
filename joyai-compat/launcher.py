@@ -4,7 +4,8 @@ Double-clickable, self-contained starter: checks whether the local streaming
 service is alive, starts it with the bundled embedded Python if needed, shows a
 gradient splash window, and opens the browser once /health responds.
 
-Configured roots (can be overridden by JOYAI_PROJECT_ROOT / JOYAI_PYTHON):
+Configured roots (can be overridden by JOYAI_PROJECT_ROOT / JOYAI_PYTHON,
+or by a joyai.env file placed next to the exe / in the working directory):
   PROJECT_ROOT = C:\\Users\\asus\\WorkBuddy\\2026-12-21-15-32-09
   PYTHON_EXE   = C:\\cuiarm\\ComfyUI_windows_portable\\python_embeded\\python.exe
 """
@@ -34,6 +35,36 @@ _PROGRESS = 0.05
 _HWND = None
 _WINDOW_OK = False
 _STOP_WINDOW = threading.Event()
+_ENV_LOADED = False
+
+
+def _load_env_file() -> None:
+    """Load KEY=VALUE overrides from joyai.env next to the exe or in cwd.
+
+    Existing process environment variables always win; this lets a deployment
+    relocate the project / Python runtime without rebuilding the exe.
+    """
+    global _ENV_LOADED
+    if _ENV_LOADED:
+        return
+    _ENV_LOADED = True
+    exe_dir = Path(sys.executable).resolve().parent
+    for base in (exe_dir, Path(__file__).resolve().parent, Path.cwd(), exe_dir.parent):
+        cfg = base / "joyai.env"
+        if not cfg.is_file():
+            continue
+        try:
+            for raw in cfg.read_text(encoding="utf-8-sig").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k, v = k.strip(), v.strip().strip('"').strip("'")
+                if k:
+                    os.environ.setdefault(k, v)
+        except OSError:
+            pass
+        break
 
 
 def _log_path() -> Path:
@@ -41,12 +72,13 @@ def _log_path() -> Path:
 
 
 def _find_compat_dir() -> Path:
+    _load_env_file()
     candidates: list[Path] = []
     env = os.environ.get("JOYAI_PROJECT_ROOT")
     if env:
         candidates.append(Path(env) / "joyai-compat")
-    exe_dir = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
-    candidates.extend([exe_dir, exe_dir.parent, exe_dir.parent.parent])
+    exe_dir = Path(sys.executable).resolve().parent
+    candidates.extend([exe_dir, exe_dir.parent, exe_dir.parent.parent, Path(__file__).resolve().parent])
     candidates.append(Path(DEFAULT_PROJECT_ROOT) / "joyai-compat")
     candidates.append(Path.cwd())
     for c in candidates:
@@ -56,12 +88,20 @@ def _find_compat_dir() -> Path:
 
 
 def _python_exe() -> str:
+    _load_env_file()
     env = os.environ.get("JOYAI_PYTHON")
     if env and Path(env).is_file():
         return env
     if Path(DEFAULT_PYTHON_EXE).is_file():
         return DEFAULT_PYTHON_EXE
-    return sys.executable
+    name = Path(sys.executable).name.lower()
+    if name in ("python.exe", "pythonw.exe", "python", "python3"):
+        return sys.executable
+    raise FileNotFoundError(
+        "找不到 ARM64 嵌入式 Python。请在 exe 同目录创建 joyai.env，写入：\n"
+        "  JOYAI_PROJECT_ROOT=<项目根目录>\n"
+        "  JOYAI_PYTHON=<ComfyUI_windows_portable/python_embeded/python.exe>"
+    )
 
 
 def _set_status(title: str, sub: str, progress: float) -> None:

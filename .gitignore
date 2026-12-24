@@ -3,6 +3,8 @@ joyai-compat/*.7z
 joyai-compat/*.exe
 joyai-compat/runtime/
 joyai-research/repo/deploy/deps/
+# Exception: 232 KB YuNet face detector is required by the face gate / face ROI enhancement
+!joyai-research/repo/deploy/deps/checkpoints/face_detection_yunet_2023mar.onnx
 tryon_service/models/*.onnx
 
 # downloaded preset reference images (reproducible via joyai-compat/download_refs.py)

@@ -13,10 +13,12 @@
 | 核心服务 | `joyai-research/repo/deploy/xvideo/serving/{serve_joyomni_streaming,joyomni_streaming,graph_runner}.py` | 流式会话、帧缓存、后处理、CUDA Graph |
 | 前端页面 | `joyai-research/repo/deploy/static/index.html` | 上行 q0.95、下行 60/85/95 档、内嵌渐变 favicon |
 | 加速内核 | `joyai-compat/{native_ops,fused_kernels,nvrtc_rt}.py`、`shim/` | 融合 ATen/NVRTC 内核、QKV scatter |
-| 文档 | `README.md`、`ENVIRONMENT.md`、`PITFALLS.md`、`RELEASE_NOTES.md` | 45+ 轮进度、环境清单、踩坑与回退 |
-| 工具 | `download_weights.py`、`bench_ws.py`、`quality_steps_probe.py`、`profile_ops.py`、`doctor.py` | 权重下载与验证/剖析 |
+| 文档 | `README.md`、`ENVIRONMENT.md`、`PITFALLS.md`、`RELEASE_NOTES.md`、`DEPLOY.md` | 45+ 轮进度、环境清单、踩坑、从零复刻部署指南 |
+| 工具 | `download_weights.py`、`bench_ws.py`、`quality_steps_probe.py`、`profile_ops.py`、`doctor.py` | 权重下载与校验、环境自检与剖析 |
+| 人脸模型 | `joyai-research/repo/deploy/deps/checkpoints/face_detection_yunet_2023mar.onnx` | 232 KB，已入库；人脸门禁与面部 ROI 必需 |
 
-模型权重（约 69 GB）不入库，由 `download_weights.py` 从 hf-mirror 下载。
+模型权重（约 69 GB；`--skip-qwen` 时约 49 GB）不入库，由 `download_weights.py` 从 hf-mirror 下载并做体积校验。
+真实部署复刻条件与验收清单见 `DEPLOY.md`：源码与配置可完整复刻，但 ARM64 embedded Python 与模型权重需自备。
 
 ## 当前画质与性能
 

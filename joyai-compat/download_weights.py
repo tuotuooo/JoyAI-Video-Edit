@@ -3,15 +3,24 @@
 Run with the ComfyUI ARM64 embedded Python, with proxy env vars cleared:
   env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy python download_weights.py
 
+Options:
+  --skip-qwen   Omit the ~20 GB Qwen3.6 prompt-enhancement checkpoint (safe when
+                the service is used with use_pe=false / JOYOMNI_PE_BACKEND=none,
+                which is the default maxmax profile).
+
+YuNet face detector (face_detection_yunet_2023mar.onnx, 232 KB) is committed in
+this repository and does not need downloading.
+
 No global proxy or Clash changes are made.
 """
-
 from __future__ import annotations
 
+import argparse
 import os
 import sys
+import time
 
-os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+os.environ["HF_ENDPOINT"] = os.environ.get("HF_ENDPOINT", "https://hf-mirror.com")
 os.environ["HF_HUB_DISABLE_XET"] = "1"
 
 from pathlib import Path
@@ -28,15 +37,44 @@ QWEN_DIR = CKPT / "Qwen3.6-27B-GPTQ-Int4-FOEM"
 DIT_FILE = "dit/joyai_video_edit_dit_1101_face++.pth"
 QWEN_REVISION = "bcfe8a7ec20eec6ce67ded4669819ae77e73af3a"
 
+# Minimum plausible sizes (GiB) used to catch truncated / interrupted downloads.
+MIN_DIT_GIB = 25.0
+MIN_VAE_GIB = 1.0
+MIN_MIMO_GIB = 10.0
+MIN_QWEN_GIB = 10.0
+
 
 def log(message: str) -> None:
     print(f"[weights] {message}", flush=True)
 
 
+def dir_gib(path: Path) -> float:
+    if path.is_file():
+        return path.stat().st_size / 2**30
+    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file()) / 2**30
+
+
+def verify(label: str, path: Path, minimum_gib: float) -> None:
+    if not path.exists():
+        raise RuntimeError(f"{label} missing: {path}")
+    size = dir_gib(path)
+    if size < minimum_gib:
+        raise RuntimeError(
+            f"{label} looks incomplete ({size:.2f} GiB < {minimum_gib:.2f} GiB): {path}. "
+            "Re-run to resume the download."
+        )
+    log(f"  verified {label}: {size:.2f} GiB")
+
+
 def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--skip-qwen", action="store_true", help="skip ~20 GB prompt-enhancement weights")
+    args = p.parse_args()
+
     CKPT.mkdir(parents=True, exist_ok=True)
     JOY_DIR.mkdir(parents=True, exist_ok=True)
 
+    t0 = time.monotonic()
     log("1/4 DiT 1.1 face++ (~32.5 GB)")
     dit = hf_hub_download(
         repo_id="jdopensource/JoyAI-Video-Edit",
@@ -62,16 +100,27 @@ def main() -> None:
     )
     log(f"MiMo ok: {mimo}")
 
-    log("4/4 Qwen3.6-27B INT4 prompt enhancement (~20 GB)")
-    qwen = snapshot_download(
-        repo_id="btbtyler09/Qwen3.6-27B-GPTQ-4bit",
-        revision=QWEN_REVISION,
-        local_dir=str(QWEN_DIR),
-        max_workers=8,
-    )
-    log(f"Qwen ok: {qwen}")
+    if args.skip_qwen:
+        log("4/4 Qwen3.6-27B INT4 skipped (--skip-qwen; only needed for use_pe=true)")
+    else:
+        log("4/4 Qwen3.6-27B INT4 prompt enhancement (~20 GB)")
+        qwen = snapshot_download(
+            repo_id="btbtyler09/Qwen3.6-27B-GPTQ-4bit",
+            revision=QWEN_REVISION,
+            local_dir=str(QWEN_DIR),
+            max_workers=8,
+        )
+        log(f"Qwen ok: {qwen}")
 
-    log("all weights downloaded")
+    log("checking sizes")
+    verify("DiT", Path(dit), MIN_DIT_GIB)
+    verify("VAE", JOY_DIR / "vae", MIN_VAE_GIB)
+    verify("MiMo", MIMO_DIR, MIN_MIMO_GIB)
+    if not args.skip_qwen:
+        verify("Qwen", QWEN_DIR, MIN_QWEN_GIB)
+    yunet = CKPT / "face_detection_yunet_2023mar.onnx"
+    log(f"  YuNet onnx: {'OK' if yunet.is_file() else 'MISSING (must be committed in repo)'} {yunet}")
+    log(f"all weights ready in {time.monotonic() - t0:.1f}s")
 
 
 if __name__ == "__main__":

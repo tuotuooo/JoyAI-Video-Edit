@@ -99,6 +99,7 @@ def main() -> None:
     check_file(CKPT / "JoyAI-Video-Edit" / "vae" / "diffusion_pytorch_model.safetensors", "VAE")
     mimo = CKPT / "MiMo-VL-7B-RL-2508"
     print(f"  MiMo-VL dir: {'OK' if mimo.is_dir() else 'MISSING'} {mimo}")
+    check_file(CKPT / "face_detection_yunet_2023mar.onnx", "YuNet (required by face gate / ROI)")
 
     section("environment for compatibility mode")
     for key in (
@@ -109,8 +110,23 @@ def main() -> None:
         print(f"  {key}={os.environ.get(key, '<unset>')}")
 
     section("verdict")
-    print("  This layer replaces custom CUDA ops with pure PyTorch bf16 kernels.")
-    print("  To actually run JoyAI you still need CUDA-capable torch and DiT/VAE/MiMo weights.")
+    required = [
+        ("CUDA torch", "torch" in sys.modules and getattr(sys.modules["torch"], "cuda", None) is not None
+         and sys.modules["torch"].cuda.is_available()),
+        ("DiT ckpt", (CKPT / "JoyAI-Video-Edit" / "dit" / "joyai_video_edit_dit_1101_face++.pth").is_file()),
+        ("VAE ckpt", (CKPT / "JoyAI-Video-Edit" / "vae" / "diffusion_pytorch_model.safetensors").is_file()),
+        ("MiMo ckpt", mimo.is_dir()),
+        ("YuNet onnx", (CKPT / "face_detection_yunet_2023mar.onnx").is_file()),
+        ("operator shim", "joyomni_ops" in sys.modules),
+        ("xvideo modules", "xvideo.serving.joyomni_streaming" in sys.modules),
+    ]
+    missing = [name for name, ok in required if not ok]
+    if missing:
+        print("  NOT READY — missing: " + ", ".join(missing))
+        print("  Fix: use ComfyUI ARM64 embedded Python, then run joyai-compat/download_weights.py")
+    else:
+        print("  READY — all runtime prerequisites present; start via joyai-compat/run_joyai.py")
+    print("  Note: Qwen3.6-27B is only needed when use_pe=true (JOYOMNI_PE_BACKEND=qwen).")
 
 
 if __name__ == "__main__":

@@ -20,10 +20,12 @@
 - `jdopensource/JoyAI-Video-Edit` 的 `dit/joyai_video_edit_dit_1101_face++.pth`（约 32.5 GB，16.26B 参数，2 步 SA-DMD 蒸馏）与 `vae/*`（约 1.5 GB）
 - `XiaomiMiMo/MiMo-VL-7B-RL-2508`（约 15 GB，文本编码器，CPU offload）
 - `btbtyler09/Qwen3.6-27B-GPTQ-4bit` revision `bcfe8a7ec20eec6ce67ded4669819ae77e73af3a`（约 20 GB，prompt enhancement，当前 `use_pe=false` 可不用）
-- `face_detection_yunet_2023mar.onnx`（YuNet 人脸检测，随仓库提供）
+- `face_detection_yunet_2023mar.onnx`（YuNet 人脸检测，232 KB，**已入库随发布包提供**，不需下载）
 
 下载时务必清空代理变量（否则 localhost 与镜像请求会走代理）：
-`env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy python download_weights.py`
+`env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy python download_weights.py --skip-qwen`
+`--skip-qwen` 可省去 20 GB 的 Qwen 权重（默认 `use_pe=false` 用不到）；下载结束会自动按最小体积校验完整性。
+从零复刻部署的完整步骤与验收清单见根目录 `DEPLOY.md`。
 
 ## 启动方式
 
