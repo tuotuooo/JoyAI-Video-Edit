@@ -11,6 +11,7 @@
 - **导入视频编辑**：支持上传 MP4 编辑并下载 MP4（`record_enabled: true`）
 - **桌面一键启动**：渐变色 logo exe（`releases/JoyAI-Video-Edit.exe`）
 - **自定义前置页面**：打开即见，点击「录制 10 秒并换装」或「手动导入 MP4」自动完成换装并下载成品 MP4；可选换装预设/参考图/自定义指令，文案与录制时长集中在 `joyai-research/repo/deploy/static/index.html` 顶部的 `LANDING_CONFIG`；亦可点「进入实时编辑模式」使用原摄像头工作流
+  - **双路摄像头录制**：浏览器允许摄像头时用 `getUserMedia` + `MediaRecorder` 本地录制；在内嵌预览面板/权限受限时自动回退到服务端 DirectShow 直采（`/api/camera/record`，PyAV libx264 MP4），无需浏览器授权；页脚「🌐 在系统浏览器中打开」可一键拉起 Chrome/Edge 用本地预览录制
 
 ---
 

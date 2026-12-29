@@ -216,6 +216,12 @@
       background: #0b0b10; aspect-ratio: 16 / 9; box-shadow: 0 10px 26px rgba(0,0,0,.18); }
     .ld-preview-wrap.show { display: block; }
     .ld-preview-wrap video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+    .ld-preview-wrap.server { background: radial-gradient(circle at 50% 42%, #2e1065 0%, #0b0b10 68%); }
+    .ld-preview-wrap.server video { display: none; }
+    .ld-srv-hint { display: none; position: absolute; left: 50%; top: 66%; transform: translateX(-50%);
+      width: min(90%, 460px); text-align: center; color: #c4b5fd; font-size: 13px; line-height: 1.5; }
+    .ld-preview-wrap.server .ld-srv-hint { display: block; }
+    .ld-foot-links { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
     .ld-rec-badge { position: absolute; top: 12px; left: 12px; display: inline-flex; align-items: center; gap: 7px;
       padding: 5px 11px; border-radius: 999px; background: rgba(0,0,0,.6); color: #fff; font-size: 12px; font-weight: 700; }
     .ld-rec-dot { width: 8px; height: 8px; border-radius: 50%; background: #ef4444; animation: ld-blink 1s infinite; }
@@ -294,6 +300,7 @@
 
     <div id="ldPreviewWrap" class="ld-preview-wrap">
       <video id="ldCamera" autoplay muted playsinline></video>
+      <div id="ldSrvHint" class="ld-srv-hint">正在使用本机摄像头录制（服务端直采，无需浏览器摄像头权限）<br />录满后自动进入换装</div>
       <span class="ld-rec-badge"><span class="ld-rec-dot"></span>录制中</span>
       <div id="ldCountdown" class="ld-countdown">10</div>
       <button id="ldCancelBtn" type="button" class="ld-cancel">取消</button>
@@ -318,7 +325,10 @@
     </div>
 
     <div class="ld-foot">
-      <button id="ldAdvanced" type="button" class="ld-link">进入实时编辑模式 →</button>
+      <div class="ld-foot-links">
+        <button id="ldAdvanced" type="button" class="ld-link">进入实时编辑模式 →</button>
+        <button id="ldOpenBrowser" type="button" class="ld-link">🌐 在系统浏览器中打开</button>
+      </div>
       <span class="ld-note">仅采集画面，无需语音；处理在本机 GPU 完成</span>
     </div>
   </div>
@@ -3061,36 +3071,111 @@ function stopLandingCamera() {
   const v = ld("ldCamera");
   if (v) v.srcObject = null;
   const w = ld("ldPreviewWrap");
-  if (w) w.classList.remove("show");
+  if (w) w.classList.remove("show", "server");
+}
+let landingServerAbort = null;
+let landingServerTimer = null;
+function landingHasBrowserCamera() {
+  return typeof navigator !== "undefined" && navigator.mediaDevices &&
+         typeof navigator.mediaDevices.getUserMedia === "function" &&
+         window.isSecureContext !== false;
+}
+function requestLandingStream() {
+  const constraints = [
+    { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24, max: 30 } },
+    { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 24 } },
+    true,
+  ];
+  const fatal = (err) => err && ["NotAllowedError", "PermissionDeniedError", "NotFoundError",
+    "DevicesNotFoundError", "NotReadableError", "TrackStartError", "SecurityError"].includes(err.name);
+  const tryOne = (i) => {
+    if (i >= constraints.length) return Promise.reject(new Error("no camera constraint matched"));
+    return navigator.mediaDevices.getUserMedia({ video: constraints[i], audio: false })
+      .catch((err) => fatal(err) ? Promise.reject(err) : tryOne(i + 1));
+  };
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) { settled = true; reject(new Error("camera request timed out")); }
+    }, 2500);
+    tryOne(0).then((s) => {
+      if (settled) { for (const t of s.getTracks()) { try { t.stop(); } catch (e) {} } return; }
+      settled = true; clearTimeout(timer); resolve(s);
+    }, (err) => {
+      if (settled) return;
+      settled = true; clearTimeout(timer); reject(err);
+    });
+  });
+}
+function recordViaServerCamera(sec, recBtn) {
+  const wrap = ld("ldPreviewWrap"), cd = ld("ldCountdown");
+  landingCancel = false;
+  landingServerAbort = new AbortController();
+  if (wrap) wrap.classList.add("server", "show");
+  if (cd) cd.textContent = String(sec);
+  let left = sec;
+  landingStatus("浏览器摄像头不可用，已自动切换为本机摄像头直采录制…", 0);
+  landingServerTimer = setInterval(() => {
+    left -= 1;
+    if (left <= 0) {
+      clearInterval(landingServerTimer); landingServerTimer = null;
+      if (cd) cd.textContent = "0";
+      landingStatus("录制完成，正在准备换装…", 98);
+      return;
+    }
+    if (cd) cd.textContent = String(left);
+    landingStatus("正在使用本机摄像头录制，剩余 " + left + " 秒…", Math.round((sec - left) / sec * 100));
+  }, 1000);
+  const finish = () => {
+    if (landingServerTimer) { clearInterval(landingServerTimer); landingServerTimer = null; }
+    if (wrap) wrap.classList.remove("server", "show");
+    if (recBtn) recBtn.disabled = false;
+    landingServerAbort = null;
+  };
+  fetch("/api/camera/record?seconds=" + sec + "&camera=0", { signal: landingServerAbort.signal })
+    .then((res) => {
+      if (!res.ok) return res.json().catch(() => ({})).then((j) => {
+        throw new Error(j.detail || ("HTTP " + res.status));
+      });
+      return res.blob();
+    })
+    .then((blob) => {
+      finish();
+      if (landingCancel) { landingClearStatus(); return; }
+      if (!blob || blob.size < 1024) throw new Error("录制文件为空");
+      const file = new File([blob], "joyai_capture_" + sec + "s.mp4", { type: "video/mp4" });
+      runLandingJob(file, sec);
+    })
+    .catch((err) => {
+      finish();
+      if (landingCancel || (err && err.name === "AbortError")) { landingClearStatus(); return; }
+      landingStatus("本机摄像头录制失败：" + String((err && err.message) || err) +
+        "。可改用「手动导入 MP4」或点下方「在系统浏览器中打开」。", 0, true);
+    });
 }
 function startLandingRecording() {
   const recBtn = ld("ldRecordBtn");
+  if (!recBtn || recBtn.disabled) return;
+  const sec = Math.max(1, Number(LANDING_CONFIG.recordSeconds) || 10);
   const mime = pickRecorderMime();
-  if (!mime || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    landingStatus("当前浏览器不支持摄像头录制，请改用「手动导入 MP4」或更换 Chrome / Edge。", 0, true);
-    return;
-  }
-  if (window.isSecureContext === false) {
-    landingStatus("摄像头需要 localhost 或 HTTPS 环境，当前页面不满足。", 0, true);
-    return;
-  }
-  if (recBtn) recBtn.disabled = true;
+  recBtn.disabled = true;
   landingCancel = false;
   landingClearStatus();
-  navigator.mediaDevices.getUserMedia({
-    video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24, max: 30 } },
-    audio: false,
-  }).then((stream) => {
+  if (!mime || !landingHasBrowserCamera()) {
+    recordViaServerCamera(sec, recBtn);
+    return;
+  }
+  requestLandingStream().then((stream) => {
     landingStream = stream;
     const v = ld("ldCamera");
     v.srcObject = stream;
     v.muted = true;
     v.playsInline = true;
+    ld("ldPreviewWrap").classList.remove("server");
     ld("ldPreviewWrap").classList.add("show");
     return v.play().catch(() => {});
   }).then(() => {
     const chunks = [];
-    const sec = Math.max(1, Number(LANDING_CONFIG.recordSeconds) || 10);
     landingRecorder = new MediaRecorder(landingStream, { mimeType: mime, videoBitsPerSecond: 6000000 });
     landingRecorder.ondataavailable = (e) => { if (e.data && e.data.size > 0) chunks.push(e.data); };
     landingRecorder.onstop = () => {
@@ -3120,10 +3205,9 @@ function startLandingRecording() {
       ld("ldCountdown").textContent = String(left);
       landingStatus("正在录制，剩余 " + left + " 秒…", Math.round((sec - left) / sec * 100));
     }, 1000);
-  }).catch((err) => {
+  }).catch(() => {
     stopLandingCamera();
-    if (recBtn) recBtn.disabled = false;
-    landingStatus("无法打开摄像头：" + String((err && err.message) || err) + "。可改用「手动导入 MP4」。", 0, true);
+    recordViaServerCamera(sec, recBtn);
   });
 }
 function applyLandingCase(item, btn) {
@@ -3228,8 +3312,20 @@ function initLanding() {
   if (cancelBtn) cancelBtn.addEventListener("click", () => {
     landingCancel = true;
     if (landingTimer) { clearInterval(landingTimer); landingTimer = null; }
+    if (landingServerTimer) { clearInterval(landingServerTimer); landingServerTimer = null; }
+    if (landingServerAbort) { try { landingServerAbort.abort(); } catch (e) {} }
     if (landingRecorder && landingRecorder.state !== "inactive") landingRecorder.stop();
     else { stopLandingCamera(); if (recBtn) recBtn.disabled = false; landingClearStatus(); }
+  });
+  const openBrowserBtn = ld("ldOpenBrowser");
+  if (openBrowserBtn) openBrowserBtn.addEventListener("click", () => {
+    landingStatus("正在用系统默认浏览器打开本页…", 0);
+    fetch("/open-browser", { method: "POST" }).then((r) => r.json()).then((j) => {
+      if (!j.ok) throw new Error("打开失败");
+      landingStatus("已在系统浏览器中打开，请在浏览器中点击录制以使用本地摄像头预览。", 100);
+    }).catch(() => {
+      landingStatus("无法自动打开浏览器，请手动在 Chrome / Edge 中访问 http://127.0.0.1:8081/", 0, true);
+    });
   });
   const importBtn = ld("ldImportBtn"), videoInput = ld("ldVideoFile");
   if (importBtn && videoInput) importBtn.addEventListener("click", () => videoInput.click());

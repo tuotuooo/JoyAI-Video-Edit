@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import uuid
+import webbrowser
 from contextlib import asynccontextmanager
 from fractions import Fraction
 from pathlib import Path
@@ -25,6 +26,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from starlette.background import BackgroundTask
 from PIL import Image
 import httpx
 import uvicorn
@@ -733,6 +735,82 @@ def _preload_gate_detectors(args: argparse.Namespace) -> None:
     except Exception as exc:
         print(f"#####[GATE] detector preload skipped: {exc!r}", flush=True)
 
+def _probe_camera_devices(max_index: int = 3) -> list[dict]:
+    """Probe local DirectShow cameras and return the usable ones."""
+    import cv2
+    devices = []
+    for idx in range(max_index + 1):
+        cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
+        if not cap.isOpened():
+            cap.release()
+            continue
+        ok, _frame = cap.read()
+        devices.append({
+            "index": idx,
+            "ok": bool(ok),
+            "width": int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0),
+            "height": int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0),
+        })
+        cap.release()
+        if ok:
+            break
+    return devices
+
+
+def _capture_camera_clip(seconds: float, camera_index: int, out_path: str,
+                         fps_target: float = 24.0) -> dict:
+    """Capture a local DirectShow camera clip to H.264 MP4 using PyAV."""
+    import cv2
+    import av
+    cap = cv2.VideoCapture(int(camera_index), cv2.CAP_DSHOW)
+    if not cap.isOpened():
+        raise RuntimeError(f"无法打开本机摄像头 #{camera_index}，请确认未被其他程序占用")
+    out = None
+    frames = 0
+    try:
+        w = max(2, (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 640) // 2) * 2)
+        h = max(2, (int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 480) // 2) * 2)
+        out = av.open(out_path, mode="w", format="mp4")
+        stream = out.add_stream("libx264", rate=int(fps_target))
+        stream.width = w
+        stream.height = h
+        stream.pix_fmt = "yuv420p"
+        stream.options = {"preset": "ultrafast", "crf": "20"}
+        started = time.monotonic()
+        next_at = started
+        while time.monotonic() - started < seconds:
+            ok, bgr = cap.read()
+            if not ok:
+                raise RuntimeError("摄像头读取中断，请检查设备连接")
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            frame = av.VideoFrame.from_ndarray(rgb, format="rgb24")
+            if frame.width != w or frame.height != h:
+                frame = frame.reformat(width=w, height=h)
+            for pkt in stream.encode(frame):
+                out.mux(pkt)
+            frames += 1
+            next_at += 1.0 / fps_target
+            delay = next_at - time.monotonic()
+            if delay > 0.002:
+                time.sleep(min(delay, 0.05))
+        for pkt in stream.encode():
+            out.mux(pkt)
+    finally:
+        if out is not None:
+            out.close()
+        cap.release()
+    if frames < 2:
+        raise RuntimeError("录制到的画面不足，请检查摄像头")
+    return {"frames": frames, "width": w, "height": h, "seconds": seconds}
+
+
+def _unlink_quietly(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 def create_app(args: argparse.Namespace) -> FastAPI:
     def get_runtime() -> JoyOmniRuntime:
         if app.state.runtime is not None:
@@ -777,6 +855,51 @@ def create_app(args: argparse.Namespace) -> FastAPI:
     app.state.active_session = None
     app.state.runtime_error = None
     app.state.ws_debug = {}
+    app.state.camera_lock = threading.Lock()
+
+    @app.get("/api/camera/status")
+    def camera_status() -> JSONResponse:
+        try:
+            devices = _probe_camera_devices()
+        except Exception as exc:
+            return JSONResponse({"available": False, "devices": [], "reason": str(exc)})
+        return JSONResponse({"available": any(d["ok"] for d in devices), "devices": devices})
+
+    @app.get("/api/camera/record")
+    async def camera_record(seconds: int = 10, camera: int = 0):
+        if not app.state.camera_lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="已有摄像头录制任务在进行中")
+        fd, path = tempfile.mkstemp(prefix="joyai_cam_", suffix=".mp4")
+        os.close(fd)
+        try:
+            sec = max(1, min(60, int(seconds)))
+            info = await asyncio.to_thread(_capture_camera_clip, float(sec), int(camera), path)
+            return FileResponse(
+                path,
+                media_type="video/mp4",
+                filename=f"joyai_capture_{sec}s.mp4",
+                headers={"X-JoyAI-Camera-Frames": str(info["frames"])},
+                background=BackgroundTask(_unlink_quietly, path),
+            )
+        except HTTPException:
+            _unlink_quietly(path)
+            raise
+        except Exception as exc:
+            _unlink_quietly(path)
+            raise HTTPException(status_code=500, detail=f"本机摄像头录制失败：{exc}")
+        finally:
+            app.state.camera_lock.release()
+
+    @app.post("/open-browser")
+    def open_browser(target: str = "/") -> JSONResponse:
+        path = target if target.startswith("/") and ".." not in target else "/"
+        host = args.host if args.host not in ("0.0.0.0", "::") else "127.0.0.1"
+        url = f"http://{host}:{args.port}{path}"
+        try:
+            webbrowser.open(url)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"无法打开系统浏览器：{exc}")
+        return JSONResponse({"ok": True, "url": url})
 
     app.state.session_gate = SessionGate()
     app.include_router(reference_router)
