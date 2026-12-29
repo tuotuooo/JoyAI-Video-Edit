@@ -30,12 +30,13 @@
 - 面部细节：全局限幅 USM 0.35(±2) + 人脸 ROI 0.9(±4)，面部梯度 +15%，无光晕
 - 显存：CUDA 视角 61.9 / 109.7 GiB，nvidia-smi 视角 46.8 / 64 GiB；容量有余量，瓶颈是算力
 
-## 自定义前置页面（10 秒录制 / 导入 MP4 → 自动换装）
+## 简洁首页（默认 `/`）与高级原页面（`/advanced`）
 
-- 打开 `http://127.0.0.1:8081/` 先看到渐变风格前置页，支持：
+- **双视图路由**：`/` 为独立简洁首页，`body.landing-mode` 隐藏原页面所有顶层 UI（顶栏 / stage / cmdbar / lightbox），录制→逐帧进度→自动下载全程留在简洁页，不跳到复杂设置；`/advanced` 完整保留原实时编辑界面，通过 `history.pushState` / `popstate` 切换，刷新与前进后退均保持视图；返回简洁页时自动停止高级模式摄像头流，避免占用服务端 DirectShow 录制
+- 打开 `http://127.0.0.1:8081/` 看到渐变风格简洁首页，支持：
   1. **录制 10 秒（双路回退）**：浏览器有权限时走 `getUserMedia` + `MediaRecorder`（优先 MP4，回退 WebM，约束逐级降级）；内嵌预览面板或权限被拒时自动切换服务端 DirectShow 直采 `/api/camera/record`（PyAV libx264 H.264 MP4，实测 10s/240 帧/2.22 MB），不依赖浏览器摄像头权限。倒计时自动录制，录完即以 `source=file` 送帧换装并自动下载成品 MP4；页脚「🌐 在系统浏览器中打开」调 `/open-browser` 一键切到默认浏览器
   2. **手动导入 MP4**：点击选择或拖拽视频文件，同样自动开始换装并下载
-  3. **换装设定**：预设角色替换 / 实时换装 / 风格 / 外貌卡片、自定义提示词、参考图上传；页面顶部「进入实时编辑模式 →」可切回原摄像头工作流，顶栏「🏠 前置页」可返回
+  3. **换装设定**：预设角色替换 / 实时换装 / 风格 / 外貌卡片、自定义提示词、参考图上传；页脚「⚙️ 进入高级实时编辑 →」进入 `/advanced` 原页面，顶栏「🏠 前置页」返回 `/`
 - 复用既有链路：`handleVideoFileChange` → `loadVideoFile` → `send()` → `source=file` 逐帧送 → `finalize_recording` → `/download_last`
 - 自定义入口：`joyai-research/repo/deploy/static/index.html` 脚本顶部的 `LANDING_CONFIG`（标题、副标题、录制秒数、默认指令、预设列表、自动下载开关）
 

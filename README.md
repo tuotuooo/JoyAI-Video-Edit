@@ -10,7 +10,8 @@
 - **实测帧率**：动态 **8.4–9.3 fps**（GPU 算力上限），静止 **约 25 fps**（上行 24 fps 封顶）
 - **导入视频编辑**：支持上传 MP4 编辑并下载 MP4（`record_enabled: true`）
 - **桌面一键启动**：渐变色 logo exe（`releases/JoyAI-Video-Edit.exe`）
-- **自定义前置页面**：打开即见，点击「录制 10 秒并换装」或「手动导入 MP4」自动完成换装并下载成品 MP4；可选换装预设/参考图/自定义指令，文案与录制时长集中在 `joyai-research/repo/deploy/static/index.html` 顶部的 `LANDING_CONFIG`；亦可点「进入实时编辑模式」使用原摄像头工作流
+- **简洁首页取代原界面（原页面完整保留）**：`/` 为默认简洁前置页，录制 / 导入 / 逐帧进度 / 自动下载 MP4 **全程留在简洁页**完成，不显示任何复杂设置；`/advanced` 为原完整实时编辑页面，通过前置页脚「⚙️ 进入高级实时编辑 →」进入、顶栏「🏠 前置页」返回（返回时自动释放摄像头）
+  - 点击「录制 10 秒并换装」或「手动导入 MP4」自动完成换装并下载成品 MP4；可选换装预设/参考图/自定义指令，文案与录制时长集中在 `joyai-research/repo/deploy/static/index.html` 顶部的 `LANDING_CONFIG`
   - **双路摄像头录制**：浏览器允许摄像头时用 `getUserMedia` + `MediaRecorder` 本地录制；在内嵌预览面板/权限受限时自动回退到服务端 DirectShow 直采（`/api/camera/record`，PyAV libx264 MP4），无需浏览器授权；页脚「🌐 在系统浏览器中打开」可一键拉起 Chrome/Edge 用本地预览录制
 
 ---

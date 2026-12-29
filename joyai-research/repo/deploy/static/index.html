@@ -190,6 +190,8 @@
       radial-gradient(circle at 85% 80%, #d1fae5 0%, transparent 42%),
       linear-gradient(135deg, #f7f5ff 0%, #eff6ff 52%, #ecfdf5 100%); }
     #landing.hidden { display: none; }
+    /* Simple mode is a full page, not an overlay: hide the entire advanced UI. */
+    body.landing-mode > :not(#landing):not(script):not(style) { display: none !important; }
     .ld-card { width: 100%; max-width: 780px; background: rgba(255,255,255,.94); border: 1px solid rgba(124,58,237,.14);
       border-radius: 26px; box-shadow: 0 24px 70px rgba(37,99,235,.12), 0 2px 8px rgba(0,0,0,.04);
       padding: 30px 34px 26px; backdrop-filter: blur(10px); }
@@ -326,7 +328,7 @@
 
     <div class="ld-foot">
       <div class="ld-foot-links">
-        <button id="ldAdvanced" type="button" class="ld-link">进入实时编辑模式 →</button>
+        <button id="ldAdvanced" type="button" class="ld-link">⚙️ 进入高级实时编辑（保留原页面） →</button>
         <button id="ldOpenBrowser" type="button" class="ld-link">🌐 在系统浏览器中打开</button>
       </div>
       <span class="ld-note">仅采集画面，无需语音；处理在本机 GPU 完成</span>
@@ -2738,11 +2740,12 @@ async function fetchAndShowResult() {
     showOutputToast(t("toast_done"), 4000);
     if (landingAutoMode) {
       landingAutoMode = false;
+      if (landingProgressTimer) { clearInterval(landingProgressTimer); landingProgressTimer = null; }
       if (LANDING_CONFIG.autoDownload) {
         triggerBrowserDownload(resultBlobUrl, "joyai_tryon_" + Date.now() + ".mp4");
         showOutputToast("✨ 换装完成，MP4 已开始下载", 5000);
       }
-      landingStatus("✨ 换装完成，成品 MP4 已生成并下载；可返回前置页继续", 100);
+      landingStatus("✨ 换装完成，成品 MP4 已自动下载；可继续录制或导入新视频", 100);
     }
   } catch (err) {
     if (myEpoch !== resultEpoch) return;
@@ -2999,8 +3002,9 @@ window.addEventListener("load", () => {
   syncRefThumb();
   showOutputIdle(true);
   updateMetrics();
-  const landing = document.getElementById("landing");
-  if (!landing || landing.classList.contains("hidden")) {
+  const advancedView = location.pathname === "/advanced" || location.search.indexOf("mode=advanced") >= 0;
+  showLanding(!advancedView, false);
+  if (advancedView) {
     ensureCamera().then(() => {
       showCameraOverlay(false);
     }).catch((err) => {
@@ -3031,15 +3035,26 @@ function landingClearStatus() {
   const box = ld("ldStatus");
   if (box) box.classList.remove("show", "err");
 }
-function showLanding(show) {
+function showLanding(show, skipHistory) {
   const el = ld("landing"), back = ld("backToLanding");
   if (!el) return;
   el.classList.toggle("hidden", !show);
+  document.body.classList.toggle("landing-mode", !!show);
   if (back) back.classList.toggle("show", !show);
+  if (skipHistory !== false) {
+    try { history.pushState({ joyaiView: show ? "landing" : "advanced" }, "", show ? "/" : "/advanced"); } catch (e) {}
+  }
   if (show) {
     landingAutoMode = false;
     landingClearStatus();
     stopActiveRun();
+    // Release the advanced camera stream so the local DirectShow recorder can use it.
+    if (typeof stream !== "undefined" && stream) {
+      for (const t of stream.getTracks()) { try { t.stop(); } catch (e) {} }
+      stream = null;
+      if (typeof camera !== "undefined" && camera) camera.srcObject = null;
+      if (typeof showCameraOverlay === "function") showCameraOverlay(true);
+    }
     startingRun = false;
     sessionGranted = false;
     setSendBusy(false, "");
@@ -3254,7 +3269,7 @@ function runLandingJob(file, knownSec) {
       }
     }
     loadVideoFile(file);
-    showLanding(false);
+    // Keep the whole job inside the simple landing page; never switch to the advanced UI.
     landingProgressTimer = setInterval(() => {
       const total = Number(videoPullTotal) || 0;
       const done = Number(backendOutFrames) || 0;
@@ -3268,13 +3283,11 @@ function runLandingJob(file, knownSec) {
     Promise.resolve(send()).catch((err) => {
       if (landingProgressTimer) { clearInterval(landingProgressTimer); landingProgressTimer = null; }
       landingAutoMode = false;
-      showLanding(true);
       landingStatus("启动失败：" + String((err && err.message) || err), 0, true);
     });
   } catch (err) {
     if (landingProgressTimer) { clearInterval(landingProgressTimer); landingProgressTimer = null; }
     landingAutoMode = false;
-    showLanding(true);
     landingStatus("启动失败：" + String((err && err.message) || err), 0, true);
   }
 }
@@ -3367,6 +3380,7 @@ function initLanding() {
     ensureCamera().then(() => showCameraOverlay(false)).catch(() => showCameraOverlay(true));
   });
   if (back) back.addEventListener("click", () => showLanding(true));
+  window.addEventListener("popstate", () => showLanding(location.pathname !== "/advanced", false));
 }
 </script>
 </body>

@@ -905,6 +905,7 @@ def create_app(args: argparse.Namespace) -> FastAPI:
     app.include_router(reference_router)
 
     @app.get("/")
+    @app.get("/advanced")
     def index() -> HTMLResponse:
         default_detection = _default_detection_mode(args)
         server_defaults = {
