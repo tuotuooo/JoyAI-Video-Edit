@@ -149,6 +149,12 @@ ENV = {
     "JOYOMNI_BOUNDED_CAP": "3.5",
     "JOYOMNI_FACE_SHARP": "1.5",
     "JOYOMNI_FACE_CAP": "6.5",
+    "JOYOMNI_TILE_ADAPT": "1",
+    "JOYOMNI_TILE_BLOCKS": "12",
+    "JOYOMNI_TILE_LO": "0.50",
+    "JOYOMNI_TILE_HI": "1.10",
+    "JOYOMNI_TILE_FACE_LO": "1.10",
+    "JOYOMNI_TILE_FACE_HI": "2.40",
     # Local composite OFF: soft head/torso masks let the original glasses/face
     # bleed through the generated character (visible double-image ghosting).
     # Full-frame DiT output avoids any paste seam or double exposure.

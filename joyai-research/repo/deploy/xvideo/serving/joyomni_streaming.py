@@ -2466,12 +2466,13 @@ class JoyOmniV2VStreamingSession:
         rims and lip contours gain real local contrast. Runs on the final 2x
         enlarged uint8 frames; zero DiT/VAE/KV work and no identity change.
         """
-        g_gain = float(os.environ.get("JOYOMNI_BOUNDED_SHARP", "0.35") or 0)
-        f_gain = float(os.environ.get("JOYOMNI_FACE_SHARP", "0.9") or 0)
+        g_gain = float(os.environ.get("JOYOMNI_BOUNDED_SHARP", "0.60") or 0)
+        f_gain = float(os.environ.get("JOYOMNI_FACE_SHARP", "1.5") or 0)
         if g_gain <= 0 and f_gain <= 0:
             return frames_chw
         dev = self.postprocess_device
         x = frames_chw.to(device=dev, dtype=torch.float32).div_(255.0)
+        _, _, h, w = x.shape
         c = x.shape[1]
         k = torch.tensor(
             [[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]],
@@ -2479,10 +2480,31 @@ class JoyOmniV2VStreamingSession:
         ).view(1, 1, 3, 3) / 16.0
         blur = torch.nn.functional.conv2d(x, k.repeat(c, 1, 1, 1), padding=1, groups=c)
         delta = x - blur
-        g_cap = float(os.environ.get("JOYOMNI_BOUNDED_CAP", "2.0") or 2.0) / 255.0
-        y = (x + g_gain * delta).clamp(x - g_cap, x + g_cap)
+        # Tile-adaptive bounded gain: each block gets a texture-dependent gain
+        # (bilinearly smoothed to remove seams), still clamped to +/- cap so
+        # halos are mathematically impossible. Default off for bit-identical
+        # fallback; enabled by the maxmax launch profile.
+        _tile_map = None
+        _face_tile_map = None
+        if os.environ.get("JOYOMNI_TILE_ADAPT", "0") == "1":
+            _tb = max(2, int(os.environ.get("JOYOMNI_TILE_BLOCKS", "12") or 12))
+            _e = delta.abs().mean(dim=1, keepdim=True)
+            _e = torch.nn.functional.adaptive_avg_pool2d(_e, (max(2, _tb * 7 // 12), _tb))
+            _flat = _e.flatten()
+            _p10, _p90 = torch.quantile(_flat, 0.10), torch.quantile(_flat, 0.90)
+            _e = ((_e - _p10) / (_p90 - _p10 + 1e-6)).clamp_(0, 1)
+            _e = torch.nn.functional.interpolate(
+                _e, size=(h, w), mode="bilinear", align_corners=False)
+            _glo = float(os.environ.get("JOYOMNI_TILE_LO", "0.50") or 0)
+            _ghi = float(os.environ.get("JOYOMNI_TILE_HI", "1.10") or 0)
+            _flo = float(os.environ.get("JOYOMNI_TILE_FACE_LO", "1.10") or 0)
+            _fhi = float(os.environ.get("JOYOMNI_TILE_FACE_HI", "2.40") or 0)
+            _tile_map = _glo + (_ghi - _glo) * _e
+            _face_tile_map = _flo + (_fhi - _flo) * _e
+            del _e, _flat
+        g_cap = float(os.environ.get("JOYOMNI_BOUNDED_CAP", "3.5") or 3.5) / 255.0
+        y = (x + (_tile_map if _tile_map is not None else g_gain) * delta).clamp(x - g_cap, x + g_cap)
         if f_gain > 0 and face_prior is not None:
-            h, w = x.shape[2], x.shape[3]
             cx, cy, csz = [float(v) for v in face_prior]
             aspect = w / float(h)
             x0 = max(0, int((cx - 1.25 * csz / aspect) * w))
@@ -2490,8 +2512,8 @@ class JoyOmniV2VStreamingSession:
             y0 = max(0, int((cy - 0.95 * csz) * h))
             y1 = min(h, int((cy + 1.15 * csz) * h))
             if x1 > x0 and y1 > y0:
-                f_cap = float(os.environ.get("JOYOMNI_FACE_CAP", "4.0") or 4.0) / 255.0
-                yf = (x + f_gain * delta).clamp(x - f_cap, x + f_cap)
+                f_cap = float(os.environ.get("JOYOMNI_FACE_CAP", "6.5") or 6.5) / 255.0
+                yf = (x + (_face_tile_map if _face_tile_map is not None else f_gain) * delta).clamp(x - f_cap, x + f_cap)
                 yy, xx = torch.meshgrid(
                     torch.arange(y0, y1, device=dev, dtype=torch.float32),
                     torch.arange(x0, x1, device=dev, dtype=torch.float32),
@@ -2524,25 +2546,28 @@ class JoyOmniV2VStreamingSession:
         # (default off; zero cost when unset). Used to A/B post-process tuning
         # against identical DiT output without re-running the diffusion model.
         _dbg_raw_dir = os.environ.get("JOYOMNI_DEBUG_RAW_DIR", "") or ""
-        if _dbg_raw_dir and not getattr(self, "_dbg_raw_done", False):
+        _dbg_n = getattr(self, "_dbg_raw_count", 0)
+        if _dbg_raw_dir and _dbg_n < 8:
             try:
                 from PIL import Image
                 _r = decoded_pixels.detach()
                 if _r.dim() == 5:
                     _r = _r[0]
                 if _r.dim() == 4:
-                    # (C,T,H,W) -> first frame (C,H,W)
-                    _r = _r[:, 0]
+                    # (C,T,H,W) -> frame at dim 1
+                    _r = _r[:, min(_dbg_n, _r.shape[1] - 1)]
                 if _r.dim() != 3:
                     raise RuntimeError(f"unexpected decoded_pixels shape {tuple(decoded_pixels.shape)}")
                 _arr = ((_r.float() * 0.5 + 0.5).clamp_(0, 1).mul_(255.0).add_(0.5)
                         .to(torch.uint8)).permute(1, 2, 0).cpu().numpy()
                 os.makedirs(_dbg_raw_dir, exist_ok=True)
-                Image.fromarray(_arr).save(os.path.join(_dbg_raw_dir, "raw_dit_frame0.png"))
-                self._dbg_raw_done = True
-                print("[DEBUG-RAW] saved raw_dit_frame0.png", flush=True)
+                _fn = f"raw_dit_frame{_dbg_n}.png"
+                Image.fromarray(_arr).save(os.path.join(_dbg_raw_dir, _fn))
+                self._dbg_raw_count = _dbg_n + 1
+                print(f"[DEBUG-RAW] saved {_fn}", flush=True)
             except Exception as exc:
                 print(f"[DEBUG-RAW] dump failed: {exc!r}", flush=True)
+                self._dbg_raw_count = 8
         # env-gated local character composite (default off): keep the sharp
         # original camera background, paste only the generated character region
         # with dedicated foreground sharpening. Global USM is bypassed in this

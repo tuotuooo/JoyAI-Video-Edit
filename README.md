@@ -105,9 +105,10 @@ python joyai-compat/bench_ws.py --fps 30 --seconds 20 --warmup 2 --jitter 2
 - 静态高保真：`JOYOMNI_STATIC_HIFI=1`、`STATIC_DETAIL=0.55`、`STATIC_JPEG_Q=98`
 - MP4 离线高保真：`JOYOMNI_OFFLINE_HQ=2`（1=fp32 bicubic，2=再加限幅细节；0=关闭，仅 `source=file` 生效）
 - 面部细节：全局限幅 USM `0.60/±3.5`，人脸 ROI `1.5/±6.5`（同输入 A/B：整体细节能量 +17.8%、人脸 +21.4%、平坦噪声 +0.005，零过冲）
+- 切块自适应增强：`JOYOMNI_TILE_ADAPT=1`（12×7 块按局部纹理能量分配限幅增益并双线性平滑，人脸区 `1.10–2.40`，仍在 `±3.5/±6.5` clamp 内；A/B 再 +12% 细节、接缝比 1.172 与全局档持平、无光晕）
 - 录制：`--record-dir joyai-compat/recordings`、`--record-codec libx264`、`--record-bitrate 16000000`
 
-回退：增强前 `JOYOMNI_BOUNDED_SHARP=0 JOYOMNI_FACE_SHARP=0`；关 MP4 离线高保真 `JOYOMNI_OFFLINE_HQ=0`；关静态高保真 `JOYOMNI_STATIC_HIFI=0`；关帧缓存 `JOYOMNI_PROFILE=recompute`；关无损调度 `JOYOMNI_DIRECT_COMMIT=0 JOYOMNI_SKIP_STORE_TAIL=0 JOYOMNI_STREAM_PRIORITY=-1`。
+回退：切块自适应 `JOYOMNI_TILE_ADAPT=0`；增强前 `JOYOMNI_BOUNDED_SHARP=0 JOYOMNI_FACE_SHARP=0`；关 MP4 离线高保真 `JOYOMNI_OFFLINE_HQ=0`；关静态高保真 `JOYOMNI_STATIC_HIFI=0`；关帧缓存 `JOYOMNI_PROFILE=recompute`；关无损调度 `JOYOMNI_DIRECT_COMMIT=0 JOYOMNI_SKIP_STORE_TAIL=0 JOYOMNI_STREAM_PRIORITY=-1`。
 
 ---
 

@@ -58,10 +58,11 @@
 - 帧缓存与静态高保真：`JOYOMNI_FRAME_CACHE=1`、`TOL=0.6`、`JOYOMNI_STATIC_HIFI=1`、`STATIC_DETAIL=0.55`、`STATIC_JPEG_Q=98`
 - MP4 离线高保真：`JOYOMNI_OFFLINE_HQ=2`（仅 `source=file` 会话，fp32 2× bicubic + 无光晕限幅细节 + 限幅 USM/人脸 ROI；实时摄像头不受影响）
 - 面部细节：`JOYOMNI_BOUNDED_SHARP=0.60`、`BOUNDED_CAP=3.5`、`FACE_SHARP=1.5`、`FACE_CAP=6.5`（严格限幅，零光晕）
+- 切块自适应：`JOYOMNI_TILE_ADAPT=1`、`TILE_BLOCKS=12`、`TILE_LO=0.50`、`TILE_HI=1.10`、`TILE_FACE_LO=1.10`、`TILE_FACE_HI=2.40`
 - 服务端摄像头直采：`/api/camera/record` 640×480 / 24 fps / libx264 `superfast` `crf=12`
 - 录制：`--record-dir joyai-compat/recordings`、`--record-codec libx264`、`--record-bitrate 16000000`；`source=file` 会话用 crf8 近无损 MP4
 
-一键回退：`JOYOMNI_BOUNDED_SHARP=0 JOYOMNI_FACE_SHARP=0`（增强前）；`JOYOMNI_OFFLINE_HQ=0`（MP4 离线高保真关）；
+一键回退：`JOYOMNI_TILE_ADAPT=0`（切块自适应关）；`JOYOMNI_BOUNDED_SHARP=0 JOYOMNI_FACE_SHARP=0`（增强前）；`JOYOMNI_OFFLINE_HQ=0`（MP4 离线高保真关）；
 `JOYOMNI_STATIC_HIFI=0`（静态高保真关）；`JOYOMNI_PROFILE=recompute`（帧缓存关）；
 `JOYOMNI_DIRECT_COMMIT=0 JOYOMNI_SKIP_STORE_TAIL=0 JOYOMNI_STREAM_PRIORITY=-1`（无损调度回退）。
 

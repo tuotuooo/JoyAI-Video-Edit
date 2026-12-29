@@ -12,6 +12,8 @@
 | q100 4:4:4 JPEG 出现绿/紫边 | 色度子采样与高量化组合的色边 | 保持 4:2:0，静态升级用 q98 |
 | 上行 JPEG q95→q98 对输出逐位无差异 | 2 步 DiT 抹平微小输入量化差 | 不折腾上行质量；离线收益改从后处理精度取：`JOYOMNI_OFFLINE_HQ=2` + 加强限幅（A/B 累计 lap_var +17.8%、人脸 +21.4%、flat_noise ≈ 不变、零过冲） |
 | Lanczos4 上采样 / 背景高频引导注入反而变糊或有斑块 | Lanczos 负瓣被局部极值 clamp 削平；背景引导受人物/光照差异门控误伤 | 否决，维持 fp32 bicubic + 纯限幅细节后处理 |
+| CLAHE 局部对比度拉爆 flat_noise（0.164→0.276+） | 分块直方图均衡放大天花板斑驳与平坦噪点、改动肤色光照 | 否决；改用平滑增益的切块自适应限幅 `JOYOMNI_TILE_ADAPT=1` |
+| 时域多帧高频融合反而抹掉细节（lap 42.8→37.4） | 帧间平均与局部极值 clamp 叠加削平高频 | 否决，与多噪声潜变量平均结论一致 |
 | 多噪声潜变量平均（N=2/4/8）五官糊、仅 22–24 dB | 平均抹掉高频 | 否决；静态改走缓存后 fp32 bicubic + 限幅细节 |
 | 静态文本 KV 用零阶缓存后编辑指令失效 | 纯 prompt-only 缓存未含真实文本 KV | `JOYOMNI_STATIC_TEXT_MODE=first`，chunk0 抓一次真实 txt K/V 后冻结 |
 | 3 步推理 / 近似 KV store / FP8 / 1 步 | 走离 2 步 SA-DMD 蒸馏分布或降精度 | 全部否决；sm_121 也不支持 rowwise/blockwise FP8 |
@@ -46,6 +48,7 @@
 
 ## 回退总表
 
+- 切块自适应：`JOYOMNI_TILE_ADAPT=0`
 - 面部增强：`JOYOMNI_BOUNDED_SHARP=0 JOYOMNI_FACE_SHARP=0`
 - 静态高保真：`JOYOMNI_STATIC_HIFI=0`
 - 帧缓存：`JOYOMNI_PROFILE=recompute`（或 `JOYOMNI_FRAME_CACHE=0`）
