@@ -30,6 +30,14 @@
 - 面部细节：BT.709 亮度 Y 单独增强（色度 Cb/Cr 不动）+ 12×7 切块自适应限幅 USM，全局 0.60–1.40(±4/255)、人脸 ROI 1.30–2.80(±7.5/255)；相比 RGB 空间增强整体 +8.9%、人脸 +12.0%、色边 −3.1%，无光晕。离线 MP4 导入与实时摄像头同样启用 YuNet 面部追踪（离线仅追踪 ROI、不做门禁拦截），静态高保真锚点同样走该增强，避免静止/运动切换时面部锐度跳变
 - 显存：CUDA 视角 61.9 / 109.7 GiB，nvidia-smi 视角 46.8 / 64 GiB；容量有余量，瓶颈是算力
 
+## 离线 MP4 高清超分（1920×1080，第二模型）
+
+- **专用超分模型**：`4x-UltraSharp.pth`（ESRGAN 家族 RRDBNet 16.7M 参数，67 MB，`deps/checkpoints/sr/`，`spandrel` 加载），仅在离线会话（`source=file`：录制 10 秒或导入 MP4）生效，实时摄像头完全不占用、帧率不变
+- **链路**：DiT 解码的干净 624×360 原始帧 → 4× 超分到 2496×1440 → 抗锯齿 bicubic 降采样到 **1920×1080** → 录制 H.264 crf8；超分后跳过旧的限幅 USM/人脸 ROI（实测叠加会把 face lap_var 227→428 过锐），可用 `JOYOMNI_SR_POST_SHARP=1` 恢复
+- **实测（同一 DiT 原始帧）**：旧 2× bicubic+增强 1248×720 整体 lap_var 50.2 / 人脸 75.3；新 4× 超分 1080p 整体 170.1 / 人脸 227.3（分别 +239% / +202%），文字、眼镜、发丝、衣纹清晰度肉眼可见提升；端到端 17 帧短测输出 1920×1080 MP4，finalize 排空 22.9 s（channels_last 优化后单帧约 0.52 s，10 秒片约 3–4 分钟）
+- **配置**：`JOYOMNI_SR_MODE=offline`（默认）/`off`/`all`，`JOYOMNI_SR_MODEL=ultrasharp|x4plus|x2`，`JOYOMNI_SR_OUT_W/H=1920/1080`，`JOYOMNI_SR_DOWNSCALE=antialias|area`，`JOYOMNI_SR_POST_SHARP=0`
+- **配套**：`download_weights.py` 新增第 5 步下载超分权重；离线 finalize 排空超时由固定 20 s 改为按待处理帧数动态计算（超分开启时 2.5 s/帧），前端 finalize watchdog 同步放宽；简洁首页副标题标注 1920×1080
+
 ## 简洁首页（默认 `/`）与高级原页面（`/advanced`）
 
 - **双视图路由**：`/` 为独立简洁首页，`body.landing-mode` 隐藏原页面所有顶层 UI（顶栏 / stage / cmdbar / lightbox），录制→逐帧进度→自动下载全程留在简洁页，不跳到复杂设置；`/advanced` 完整保留原实时编辑界面，通过 `history.pushState` / `popstate` 切换，刷新与前进后退均保持视图；返回简洁页时自动停止高级模式摄像头流，避免占用服务端 DirectShow 录制

@@ -2558,6 +2558,44 @@ class JoyOmniV2VStreamingSession:
         return out
 
     @torch.no_grad()
+    def _get_sr_upscaler(self):
+        """Lazily build the dedicated super-resolution upscaler (offline HD export)."""
+        if getattr(self, "_sr_upscaler_checked", False):
+            return getattr(self, "_sr_upscaler", None)
+        self._sr_upscaler_checked = True
+        self._sr_upscaler = None
+        mode = (os.environ.get("JOYOMNI_SR_MODE", "off") or "off").strip().lower()
+        if mode in ("", "0", "off", "false", "none"):
+            return None
+        if mode == "offline" and not getattr(self.runtime, "lossless_output", False):
+            return None
+        try:
+            from pathlib import Path
+
+            from xvideo.serving.sr_upscaler import SuperResolver, resolve_sr_model_path
+
+            spec = (os.environ.get("JOYOMNI_SR_MODEL", "") or "ultrasharp").strip()
+            path = resolve_sr_model_path(spec)
+            if path is None or not Path(path).is_file():
+                print(f"#####[SR] weights not found: {path} (spec={spec!r})", flush=True)
+                return None
+            ow = int(os.environ.get("JOYOMNI_SR_OUT_W", "1920") or 0)
+            oh = int(os.environ.get("JOYOMNI_SR_OUT_H", "1080") or 0)
+            half = os.environ.get("JOYOMNI_SR_FP16", "1") != "0"
+            ds = (os.environ.get("JOYOMNI_SR_DOWNSCALE", "antialias") or "antialias").strip().lower()
+            self._sr_upscaler = SuperResolver(
+                path, self.postprocess_device, out_w=ow, out_h=oh, half=half, downscale=ds
+            )
+            print(
+                f"#####[SR] enabled mode={mode} model={Path(path).name} out={ow}x{oh} "
+                f"fp16={half} downscale={ds}",
+                flush=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"#####[SR] init failed: {exc!r}", flush=True)
+            self._sr_upscaler = None
+        return self._sr_upscaler
+
     def _pack_decoded_pixels(
         self,
         decoded_pixels: torch.Tensor,
@@ -2616,7 +2654,33 @@ class JoyOmniV2VStreamingSession:
             except ValueError:
                 _offline_hq = 0
         frames_chw = None
-        if static_hifi and _post_scale > 1:
+        _sr_model = self._get_sr_upscaler()
+        _skip_bounded = False
+        if _sr_model is not None:
+            # The SR network output is already crisp; the bicubic-era bounded
+            # USM + face ROI would over-sharpen it (A/B: face lap_var 227 ->
+            # 428 with visible crunching), so skip it unless explicitly asked.
+            _skip_bounded = os.environ.get("JOYOMNI_SR_POST_SHARP", "0") != "1"
+            # Dedicated offline HD export: run the ESRGAN-family upscaler on the
+            # clean raw VAE-decoded frames (no bicubic pre-blur, no JPEG input),
+            # then downsample its native output to 1920x1080. Realtime sessions
+            # never enter this branch unless JOYOMNI_SR_MODE=all.
+            _x = decoded_pixels.to(device=post_device, dtype=torch.float32)
+            _x = (_x * 0.5 + 0.5).clamp_(0, 1)
+            if _x.dim() == 5:
+                _x = _x[0]
+            _x = _x.permute(1, 0, 2, 3).contiguous()  # (T,C,H,W)
+            _t_sr = time.perf_counter()
+            _x = _sr_model(_x)
+            if profile is not None:
+                profile["sr_s"] = float(profile.get("sr_s", 0.0)) + (
+                    time.perf_counter() - _t_sr
+                )
+            frames_chw = (
+                (_x.clamp_(0, 1).mul_(255.0).add_(0.5)).to(torch.uint8).contiguous()
+            )
+            del _x
+        elif static_hifi and _post_scale > 1:
             # Static-only highest-fidelity path (zero extra DiT/VAE compute):
             # fp32 bicubic enlargement (no fp16 rounding) + halo-free clamped
             # local-detail enhancement.  Clamping to the 3x3 local min/max makes
@@ -2761,7 +2825,7 @@ class JoyOmniV2VStreamingSession:
         # applying the same luminance-first bounded USM + face ROI keeps static
         # anchors at the same dermal/edge fidelity as dynamic frames (and avoids
         # a visible sharpness jump when motion resumes).
-        if os.environ.get("JOYOMNI_BOUNDED_SHARP", "0.35") != "0":
+        if (not _skip_bounded) and os.environ.get("JOYOMNI_BOUNDED_SHARP", "0.35") != "0":
             frames_chw = self._apply_bounded_sharpness(frames_chw, face_prior=face_prior)
 
         if self.runtime.lossless_output or self.settings.output_codec == "h264":

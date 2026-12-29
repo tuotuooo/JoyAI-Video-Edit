@@ -286,7 +286,7 @@
       <img id="ldLogo" class="ld-logo" alt="JoyAI" />
       <div>
         <h1 id="ldTitle">JoyAI 视频换装</h1>
-        <p id="ldSubtitle" class="ld-sub">录一段 10 秒视频，或导入已有 MP4，自动换装并导出成品 MP4</p>
+        <p id="ldSubtitle" class="ld-sub">录一段 10 秒视频，或导入已有 MP4，自动换装并导出 1920×1080 成品 MP4</p>
       </div>
       <span class="ld-badge">maxmax 全画质</span>
     </div>
@@ -476,7 +476,7 @@ const SERVER_DEFAULTS = __SERVER_DEFAULTS__;
 /* Customizable front page: edit these values to rebrand the entry screen. */
 const LANDING_CONFIG = {
   title: "JoyAI 视频换装",
-  subtitle: "录一段 10 秒视频，或导入已有 MP4，自动换装并导出成品 MP4",
+  subtitle: "录一段 10 秒视频，或导入已有 MP4，自动换装并导出 1920×1080 成品 MP4",
   recordSeconds: 10,
   autoDownload: true,
   defaultPrompt: "将主角替换为参考图片中的角色。",
@@ -2596,7 +2596,7 @@ function handleVideoEnded() {
       if (outputWaitOverlay) outputWaitOverlay.style.display = "none";
       showOutputIdle(true);
       setSendBusy(false, "");
-    }, 30000);
+    }, Math.max(30000, Math.round((Number(videoPullTotal) || 0) * 900 + 30000)));
     try { ws.send(JSON.stringify({ session_id: activeSessionId, type: "finalize_recording" })); }
     catch (err) {}
   }

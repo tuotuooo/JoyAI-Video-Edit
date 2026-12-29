@@ -126,7 +126,7 @@ ENV = {
     "JOYOMNI_UI_DOWNLINK_TIERS": "60,85,95",
     # Full-precision 624x360 generation + 2x bicubic = 1248x720 output; replace
     # the upstream "quality is reduced" banner with an accurate description.
-    "JOYOMNI_UI_RES_NOTICE": "全 bf16 精度以 {res} 生成，2× 放大输出 1248×720（全输出画质模式）|Full bf16 generation at {res}, 2x enlarged to 1248x720 (max output quality)",
+    "JOYOMNI_UI_RES_NOTICE": "全 bf16 精度以 {res} 生成；实时 2× 放大输出 1248×720，离线 MP4 4× 超分输出 1920×1080（全输出画质模式）|Full bf16 generation at {res}; live 2x enlarged to 1248x720, offline MP4 4x super-resolved to 1920x1080 (max output quality)",
 
     # Clean 2x bicubic enlargement to the model-native 1248x720 output.
     # Unsharp / tile-gain / CAS are OFF: aggressive sharpening produced white
@@ -171,6 +171,19 @@ ENV = {
     "JOYOMNI_LOCAL_COMP_DIFF_LO": "0.03",
     "JOYOMNI_LOCAL_COMP_DIFF_HI": "0.11",
     "JOYOMNI_LOCAL_COMP_PRIOR": "0",
+    # Dedicated offline HD super-resolution model (new second model for export
+    # quality): JOYOMNI_SR_MODE=offline runs it only for source=file sessions
+    # (recorded / imported MP4), upscaling the raw 624x360 DiT frames with the
+    # 4x ESRGAN-family network and antialiased-downsampling the 2496x1440
+    # result to 1920x1080.  Live camera sessions keep their realtime fps.
+    # Set JOYOMNI_SR_MODE=off to disable, =all to also apply to live camera.
+    "JOYOMNI_SR_MODE": "offline",
+    "JOYOMNI_SR_MODEL": "ultrasharp",
+    "JOYOMNI_SR_OUT_W": "1920",
+    "JOYOMNI_SR_OUT_H": "1080",
+    "JOYOMNI_SR_FP16": "1",
+    "JOYOMNI_SR_DOWNSCALE": "antialias",
+    "JOYOMNI_SR_POST_SHARP": "0",
 }
 
 DEFAULT_ARGS = [

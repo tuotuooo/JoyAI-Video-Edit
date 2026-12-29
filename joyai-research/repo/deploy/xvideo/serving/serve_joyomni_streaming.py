@@ -1576,7 +1576,16 @@ def create_app(args: argparse.Namespace) -> FastAPI:
 
         async def _drain_session() -> None:
             await _run_work(session.flush_pending, timeout=max(0.1, float(args.push_frame_timeout_s)))
-            deadline = time.monotonic() + 20.0
+            # Offline HD super-resolution costs ~0.75 s/frame, so a 10 s clip
+            # (240 frames) needs ~3 min to drain; scale the wait with the
+            # pending backlog instead of the fixed 20 s bicubic-era timeout.
+            _sr_on = lossless_mode and (
+                (os.environ.get("JOYOMNI_SR_MODE", "off") or "off").strip().lower()
+                in ("offline", "all")
+            )
+            _budget = 2.5 if _sr_on else 0.25
+            _pending = max(0, int(edit_frames) - int(completed_frames))
+            deadline = time.monotonic() + max(20.0, _pending * _budget)
             while completed_frames < edit_frames:
                 _check_output()
                 if time.monotonic() >= deadline:

@@ -10,7 +10,7 @@
 
 | # | 内容 | 物理路径 | 体积 |
 |---|---|---|---|
-| A1 | 模型权重根目录 | `C:\Users\asus\WorkBuddy\2026-12-21-15-32-09\joyai-research\repo\deploy\deps\checkpoints\` | 67.66 GiB / 98 文件 |
+| A1 | 模型权重根目录 | `C:\Users\asus\WorkBuddy\2026-12-21-15-32-09\joyai-research\repo\deploy\deps\checkpoints\` | 67.78 GiB / 100 文件 |
 | A2 | ARM64 Python 环境 | `C:\cuiarm\ComfyUI_windows_portable\python_embeded\` | 3.88 GiB / 70,063 文件 |
 | A3 | 发布归档 + 启动器 + 校验和 | `C:\Users\asus\WorkBuddy\2026-12-21-15-32-09\releases\`（`JoyAI-Video-Edit-v1.0-maxmax.zip`、`JoyAI-Video-Edit.exe`、`SHA256SUMS.txt`） | 31.8 MB |
 
@@ -22,6 +22,8 @@ A1 明细（可按需只拷其中一部分）：
 | `MiMo-VL-7B-RL-2508\` | 15.50 GiB / 45 文件 | **必需**（文本编码器） |
 | `Qwen3.6-27B-GPTQ-Int4-FOEM\` | 20.43 GiB / 43 文件 | 可选，默认 `use_pe=false`，省 20.43 GiB |
 | `face_detection_yunet_2023mar.onnx` | 232 KB | 已在 A3 压缩包内，可不单独拷 |
+| `sr\4x-UltraSharp.pth` | 64 MB | **必需**（离线 MP4 4× 超分 1920×1080）；缺失时自动回退 1248×720，也可用 `download_weights.py` 重新拉取 |
+| `sr\RealESRGAN_x4plus.pth` | 64 MB | 可选备选模型（`JOYOMNI_SR_MODEL=x4plus`，观感更自然、锐度略低） |
 
 A2 明细：`Lib\` 3.85 GiB / 69,984 文件（含 ARM64 专用 `torch 2.16.0.dev+cu134`、`av`、`opencv`、`numpy`、`pillow` 等），`Scripts\` 40 文件，`share\` 1 文件。win_arm64 wheel 不在 PyPI，因此 **必须拷这个目录**，不能靠 `pip install -r requirements.txt` 替代。
 

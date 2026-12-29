@@ -79,7 +79,7 @@ def main() -> None:
     for name in (
         "numpy", "PIL", "cv2", "fastapi", "uvicorn", "uvloop", "httpx",
         "websockets", "transformers", "diffusers", "peft", "accelerate",
-        "einops", "av", "imageio_ffmpeg", "loguru",
+        "einops", "av", "imageio_ffmpeg", "loguru", "spandrel",
     ):
         print(f"  {name:18s}: {check_import(name)}")
 
@@ -100,12 +100,13 @@ def main() -> None:
     mimo = CKPT / "MiMo-VL-7B-RL-2508"
     print(f"  MiMo-VL dir: {'OK' if mimo.is_dir() else 'MISSING'} {mimo}")
     check_file(CKPT / "face_detection_yunet_2023mar.onnx", "YuNet (required by face gate / ROI)")
+    check_file(CKPT / "sr" / "4x-UltraSharp.pth", "SR 4x-UltraSharp (optional, offline HD export)")
 
     section("environment for compatibility mode")
     for key in (
         "JOYOMNI_FP8_IMG", "JOYOMNI_FP8_TXT", "JOYOMNI_FA4_ATTN",
-        "JOYOMNI_SAGE_ATTN", "JOYOMNI_CUDA_GRAPH", "JOYOMNI_PE_BACKEND",
-        "JOYOMNI_DEVICE",
+        "JOYOMNI_SAGE_ATTN",         "JOYOMNI_CUDA_GRAPH", "JOYOMNI_PE_BACKEND",
+        "JOYOMNI_DEVICE", "JOYOMNI_SR_MODE",
     ):
         print(f"  {key}={os.environ.get(key, '<unset>')}")
 
