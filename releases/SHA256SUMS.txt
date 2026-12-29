@@ -1,3 +1,3 @@
-# JoyAI-Video-Edit v1.0-maxmax release artifacts (commit 31d7987)
-a0b62633abdd6a343019c1bccc3005c3de9432dc629a5153f3e062a16c4af60e  JoyAI-Video-Edit-v1.0-maxmax.zip
+# JoyAI-Video-Edit v1.0-maxmax release artifacts (commit a8bf109)
+2c09994f38f840fd0ef895e23652752b0b13ba51f79552db7ec15bc1d8dcba76  JoyAI-Video-Edit-v1.0-maxmax.zip
 2b1cc95e4def8b9e0a497534e7f26c570aa7ace0a1ada6fb42acdbe10c20775b  JoyAI-Video-Edit.exe
