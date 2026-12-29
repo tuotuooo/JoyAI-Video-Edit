@@ -30,6 +30,15 @@
 - 面部细节：全局限幅 USM 0.35(±2) + 人脸 ROI 0.9(±4)，面部梯度 +15%，无光晕
 - 显存：CUDA 视角 61.9 / 109.7 GiB，nvidia-smi 视角 46.8 / 64 GiB；容量有余量，瓶颈是算力
 
+## 自定义前置页面（10 秒录制 / 导入 MP4 → 自动换装）
+
+- 打开 `http://127.0.0.1:8081/` 先看到渐变风格前置页，支持：
+  1. **录制 10 秒**：`getUserMedia` + `MediaRecorder`（优先 MP4，回退 WebM），倒计时自动录制，录完即以 `source=file` 送帧换装，完成后自动下载成品 MP4
+  2. **手动导入 MP4**：点击选择或拖拽视频文件，同样自动开始换装并下载
+  3. **换装设定**：预设角色替换 / 实时换装 / 风格 / 外貌卡片、自定义提示词、参考图上传；页面顶部「进入实时编辑模式 →」可切回原摄像头工作流，顶栏「🏠 前置页」可返回
+- 复用既有链路：`handleVideoFileChange` → `loadVideoFile` → `send()` → `source=file` 逐帧送 → `finalize_recording` → `/download_last`
+- 自定义入口：`joyai-research/repo/deploy/static/index.html` 脚本顶部的 `LANDING_CONFIG`（标题、副标题、录制秒数、默认指令、预设列表、自动下载开关）
+
 ## 进度主线（按提交）
 
 `7d8d2f4` 全 bf16 maxmax 基线 → `aa9a86a` / `1e8ac51` 逐位无损调度（VAE 融合范数、融合 KV、direct commit、skip store tail、QKV scatter）→ `9efb3e7` 帧缓存 + `maxmax/exact/recompute` 命名档位 → `2d5319f` 静态渐进高保真 → `22c9aa5` 录制与下载修复 → `930ff22` 无光晕面部限幅增强 → `3f672aa` 渐变 logo 桌面启动器

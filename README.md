@@ -10,6 +10,7 @@
 - **实测帧率**：动态 **8.4–9.3 fps**（GPU 算力上限），静止 **约 25 fps**（上行 24 fps 封顶）
 - **导入视频编辑**：支持上传 MP4 编辑并下载 MP4（`record_enabled: true`）
 - **桌面一键启动**：渐变色 logo exe（`releases/JoyAI-Video-Edit.exe`）
+- **自定义前置页面**：打开即见，点击「录制 10 秒并换装」或「手动导入 MP4」自动完成换装并下载成品 MP4；可选换装预设/参考图/自定义指令，文案与录制时长集中在 `joyai-research/repo/deploy/static/index.html` 顶部的 `LANDING_CONFIG`；亦可点「进入实时编辑模式」使用原摄像头工作流
 
 ---
 
