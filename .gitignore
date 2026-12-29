@@ -38,6 +38,7 @@ joyai-compat/qe*/
 
 # --- A/B probe outputs, recordings, build scratch (regenerable, never versioned) ---
 joyai-compat/recordings/
+joyai-compat/hq_ab/
 joyai-compat/build_launcher/
 joyai-compat/*_out/
 joyai-compat/*_data/

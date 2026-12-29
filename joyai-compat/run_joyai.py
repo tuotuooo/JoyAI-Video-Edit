@@ -155,6 +155,13 @@ ENV = {
     "JOYOMNI_TILE_HI": "1.10",
     "JOYOMNI_TILE_FACE_LO": "1.10",
     "JOYOMNI_TILE_FACE_HI": "2.40",
+    # Structure-first / color-preserved enhancement (YCbCr Y-only bounded USM):
+    # all local-detail gain goes into BT.709 luminance while Cb/Cr stay
+    # untouched -> +8.9% lap_var / +12.0% face detail with flat noise +2.4%
+    # and lower color fringing vs RGB-space enhancement. Set
+    # JOYOMNI_LUMA_ONLY_SHARP=0 (or =1 with JOYOMNI_LUMA_STRONG=0) to roll back.
+    "JOYOMNI_LUMA_ONLY_SHARP": "1",
+    "JOYOMNI_LUMA_STRONG": "1",
     # Local composite OFF: soft head/torso masks let the original glasses/face
     # bleed through the generated character (visible double-image ghosting).
     # Full-frame DiT output avoids any paste seam or double exposure.

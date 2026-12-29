@@ -2478,6 +2478,18 @@ class JoyOmniV2VStreamingSession:
             [[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]],
             device=dev, dtype=torch.float32,
         ).view(1, 1, 3, 3) / 16.0
+        _yc = os.environ.get("JOYOMNI_LUMA_ONLY_SHARP", "0") == "1"
+        _yc_cb = _yc_cr = None
+        if _yc and c == 3:
+            # Structure-first / color-preserved path: BT.709 Y carries all the
+            # detail, Cb/Cr stay bit-identical so color fringing and hue drift
+            # cannot be introduced by sharpening. Inverse matrix matches forward.
+            r, g, b = x[:, 0:1], x[:, 1:2], x[:, 2:3]
+            _yc_y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            _yc_cb = -0.114572 * r - 0.385428 * g + 0.5 * b + 0.5
+            _yc_cr = 0.5 * r - 0.454153 * g - 0.045847 * b + 0.5
+            x = _yc_y
+            c = 1
         blur = torch.nn.functional.conv2d(x, k.repeat(c, 1, 1, 1), padding=1, groups=c)
         delta = x - blur
         # Tile-adaptive bounded gain: each block gets a texture-dependent gain
@@ -2495,14 +2507,17 @@ class JoyOmniV2VStreamingSession:
             _e = ((_e - _p10) / (_p90 - _p10 + 1e-6)).clamp_(0, 1)
             _e = torch.nn.functional.interpolate(
                 _e, size=(h, w), mode="bilinear", align_corners=False)
-            _glo = float(os.environ.get("JOYOMNI_TILE_LO", "0.50") or 0)
-            _ghi = float(os.environ.get("JOYOMNI_TILE_HI", "1.10") or 0)
-            _flo = float(os.environ.get("JOYOMNI_TILE_FACE_LO", "1.10") or 0)
-            _fhi = float(os.environ.get("JOYOMNI_TILE_FACE_HI", "2.40") or 0)
+            _strong = _yc and os.environ.get("JOYOMNI_LUMA_STRONG", "0") == "1"
+            _glo = float(os.environ.get("JOYOMNI_TILE_LO", "0.60" if _strong else "0.50") or 0)
+            _ghi = float(os.environ.get("JOYOMNI_TILE_HI", "1.40" if _strong else "1.10") or 0)
+            _flo = float(os.environ.get("JOYOMNI_TILE_FACE_LO", "1.30" if _strong else "1.10") or 0)
+            _fhi = float(os.environ.get("JOYOMNI_TILE_FACE_HI", "2.80" if _strong else "2.40") or 0)
             _tile_map = _glo + (_ghi - _glo) * _e
             _face_tile_map = _flo + (_fhi - _flo) * _e
             del _e, _flat
-        g_cap = float(os.environ.get("JOYOMNI_BOUNDED_CAP", "3.5") or 3.5) / 255.0
+        g_cap = float(os.environ.get(
+            "JOYOMNI_BOUNDED_CAP", "4.0" if (_yc and os.environ.get("JOYOMNI_LUMA_STRONG", "0") == "1") else "3.5"
+        ) or 3.5) / 255.0
         y = (x + (_tile_map if _tile_map is not None else g_gain) * delta).clamp(x - g_cap, x + g_cap)
         if f_gain > 0 and face_prior is not None:
             cx, cy, csz = [float(v) for v in face_prior]
@@ -2512,7 +2527,9 @@ class JoyOmniV2VStreamingSession:
             y0 = max(0, int((cy - 0.95 * csz) * h))
             y1 = min(h, int((cy + 1.15 * csz) * h))
             if x1 > x0 and y1 > y0:
-                f_cap = float(os.environ.get("JOYOMNI_FACE_CAP", "6.5") or 6.5) / 255.0
+                f_cap = float(os.environ.get(
+                    "JOYOMNI_FACE_CAP", "7.5" if (_yc and os.environ.get("JOYOMNI_LUMA_STRONG", "0") == "1") else "6.5"
+                ) or 6.5) / 255.0
                 yf = (x + (_face_tile_map if _face_tile_map is not None else f_gain) * delta).clamp(x - f_cap, x + f_cap)
                 yy, xx = torch.meshgrid(
                     torch.arange(y0, y1, device=dev, dtype=torch.float32),
@@ -2526,6 +2543,15 @@ class JoyOmniV2VStreamingSession:
                 y = y.clone()
                 y[:, :, y0:y1, x0:x1] = y[:, :, y0:y1, x0:x1] * (1.0 - mask) + yf[:, :, y0:y1, x0:x1] * mask
                 del yf, mask, yy, xx, d
+        if _yc_cb is not None:
+            # Exact BT.709 inverse; Cb/Cr are never modified by the sharpening.
+            db, dr = _yc_cb - 0.5, _yc_cr - 0.5
+            y = torch.cat([
+                y + 1.5748 * dr,
+                y - 0.468124 * dr - 0.187324 * db,
+                y + 1.8556 * db,
+            ], dim=1).clamp_(0, 1)
+            del _yc_cb, _yc_cr
         out = (y.mul_(255.0).add_(0.5)).clamp_(0, 255).to(torch.uint8).contiguous()
         del x, blur, delta, y
         return out
