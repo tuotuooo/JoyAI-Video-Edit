@@ -775,7 +775,7 @@ def _capture_camera_clip(seconds: float, camera_index: int, out_path: str,
         stream.width = w
         stream.height = h
         stream.pix_fmt = "yuv420p"
-        stream.options = {"preset": "ultrafast", "crf": "20"}
+        stream.options = {"preset": "superfast", "crf": "12"}
         started = time.monotonic()
         next_at = started
         while time.monotonic() - started < seconds:

@@ -2520,6 +2520,29 @@ class JoyOmniV2VStreamingSession:
         static_hifi: bool = False,
     ) -> list[bytes]:
         post_device = self.postprocess_device
+        # Optional one-shot diagnostic dump of the raw VAE-decoded frame
+        # (default off; zero cost when unset). Used to A/B post-process tuning
+        # against identical DiT output without re-running the diffusion model.
+        _dbg_raw_dir = os.environ.get("JOYOMNI_DEBUG_RAW_DIR", "") or ""
+        if _dbg_raw_dir and not getattr(self, "_dbg_raw_done", False):
+            try:
+                from PIL import Image
+                _r = decoded_pixels.detach()
+                if _r.dim() == 5:
+                    _r = _r[0]
+                if _r.dim() == 4:
+                    # (C,T,H,W) -> first frame (C,H,W)
+                    _r = _r[:, 0]
+                if _r.dim() != 3:
+                    raise RuntimeError(f"unexpected decoded_pixels shape {tuple(decoded_pixels.shape)}")
+                _arr = ((_r.float() * 0.5 + 0.5).clamp_(0, 1).mul_(255.0).add_(0.5)
+                        .to(torch.uint8)).permute(1, 2, 0).cpu().numpy()
+                os.makedirs(_dbg_raw_dir, exist_ok=True)
+                Image.fromarray(_arr).save(os.path.join(_dbg_raw_dir, "raw_dit_frame0.png"))
+                self._dbg_raw_done = True
+                print("[DEBUG-RAW] saved raw_dit_frame0.png", flush=True)
+            except Exception as exc:
+                print(f"[DEBUG-RAW] dump failed: {exc!r}", flush=True)
         # env-gated local character composite (default off): keep the sharp
         # original camera background, paste only the generated character region
         # with dedicated foreground sharpening. Global USM is bypassed in this

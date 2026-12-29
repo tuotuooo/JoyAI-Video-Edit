@@ -110,7 +110,7 @@ ENV = {
     # Multi-sample averaging / 4:4:4 chroma / higher native resolution were
     # A/B-rejected (mode blur, chroma ringing, character identity drift).
     "JOYOMNI_STATIC_HIFI": "1",
-    "JOYOMNI_STATIC_DETAIL": "0.25",
+    "JOYOMNI_STATIC_DETAIL": "0.55",
     "JOYOMNI_STATIC_JPEG_Q": "98",
     "JOYOMNI_STATIC_JPEG_444": "0",
     # Offline MP4 / imported-file sessions (source=file) have no realtime fps
@@ -145,10 +145,10 @@ ENV = {
     # detail inside the detected face ROI (0.9, clamped to +/-4/255). Unlike
     # the rejected unbounded USM/CAS, overshoot white/black halos are
     # impossible; no DiT/VAE recompute and no identity change.
-    "JOYOMNI_BOUNDED_SHARP": "0.35",
-    "JOYOMNI_BOUNDED_CAP": "2.0",
-    "JOYOMNI_FACE_SHARP": "0.9",
-    "JOYOMNI_FACE_CAP": "4.0",
+    "JOYOMNI_BOUNDED_SHARP": "0.60",
+    "JOYOMNI_BOUNDED_CAP": "3.5",
+    "JOYOMNI_FACE_SHARP": "1.5",
+    "JOYOMNI_FACE_CAP": "6.5",
     # Local composite OFF: soft head/torso masks let the original glasses/face
     # bleed through the generated character (visible double-image ghosting).
     # Full-frame DiT output avoids any paste seam or double exposure.

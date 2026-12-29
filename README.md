@@ -102,9 +102,9 @@ python joyai-compat/bench_ws.py --fps 30 --seconds 20 --warmup 2 --jitter 2
 默认集中在 `joyai-compat/run_joyai.py` 的 `ENV` 字典，已有环境变量优先：
 
 - `JOYOMNI_PROFILE=maxmax`（默认）| `exact` | `recompute`：仅改变帧缓存严格度，不改变画质
-- 静态高保真：`JOYOMNI_STATIC_HIFI=1`、`STATIC_DETAIL=0.25`、`STATIC_JPEG_Q=98`
+- 静态高保真：`JOYOMNI_STATIC_HIFI=1`、`STATIC_DETAIL=0.55`、`STATIC_JPEG_Q=98`
 - MP4 离线高保真：`JOYOMNI_OFFLINE_HQ=2`（1=fp32 bicubic，2=再加限幅细节；0=关闭，仅 `source=file` 生效）
-- 面部细节：全局限幅 USM `0.35/±2`，人脸 ROI `0.9/±4`
+- 面部细节：全局限幅 USM `0.60/±3.5`，人脸 ROI `1.5/±6.5`（同输入 A/B：整体细节能量 +17.8%、人脸 +21.4%、平坦噪声 +0.005，零过冲）
 - 录制：`--record-dir joyai-compat/recordings`、`--record-codec libx264`、`--record-bitrate 16000000`
 
 回退：增强前 `JOYOMNI_BOUNDED_SHARP=0 JOYOMNI_FACE_SHARP=0`；关 MP4 离线高保真 `JOYOMNI_OFFLINE_HQ=0`；关静态高保真 `JOYOMNI_STATIC_HIFI=0`；关帧缓存 `JOYOMNI_PROFILE=recompute`；关无损调度 `JOYOMNI_DIRECT_COMMIT=0 JOYOMNI_SKIP_STORE_TAIL=0 JOYOMNI_STREAM_PRIORITY=-1`。
