@@ -8,7 +8,7 @@
 | 交付物 | 路径 | 说明 |
 |---|---|---|
 | 桌面启动器 | `releases/JoyAI-Video-Edit.exe`（亦在 `dist/` 与桌面） | 7.9 MB，PyInstaller onefile win_arm64，内嵌 7 尺寸渐变 ICO |
-| 发布归档 | `releases/JoyAI-Video-Edit-v1.0-maxmax.zip` | 23.65 MB，189 项，SHA256 与 exe 见 `releases/SHA256SUMS.txt` |
+| 发布归档 | `releases/JoyAI-Video-Edit-v1.0-maxmax.zip` | 23.66 MB，192 项，SHA256 与 exe 见 `releases/SHA256SUMS.txt` |
 | 渐变 logo | `joyai-compat/assets/joyai_gradient_logo.png` / `.ico` | 紫→蓝→青绿渐变 + 白色视频播放符号，网页 favicon 同款 |
 | 启动入口 | `joyai-compat/run_joyai.py`、`launcher.py` | 默认 maxmax 档 + 环境变量覆盖 |
 | 核心服务 | `joyai-research/repo/deploy/xvideo/serving/{serve_joyomni_streaming,joyomni_streaming,graph_runner}.py` | 流式会话、帧缓存、后处理、CUDA Graph |
