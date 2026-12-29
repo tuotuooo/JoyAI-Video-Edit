@@ -184,6 +184,14 @@ ENV = {
     "JOYOMNI_SR_FP16": "1",
     "JOYOMNI_SR_DOWNSCALE": "antialias",
     "JOYOMNI_SR_POST_SHARP": "0",
+    # Face restoration model (GFPGAN v1.4, third model for export quality):
+    # runs on the super-resolved 1080p frame during offline export only. The
+    # 624x360 DiT face is ~110x150 px, so SR alone still leaves a flat face;
+    # GFPGAN rebuilds eyes / brows / lips / skin detail from an aligned 512
+    # face crop. Set JOYOMNI_FACE_RESTORE=0 to fall back to SR-only output.
+    "JOYOMNI_FACE_RESTORE": "1",
+    "JOYOMNI_FACE_RESTORE_MODEL": "gfpgan",
+    "JOYOMNI_FACE_RESTORE_STRENGTH": "1.0",
 }
 
 DEFAULT_ARGS = [

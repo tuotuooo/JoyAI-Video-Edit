@@ -22,6 +22,7 @@
 - `btbtyler09/Qwen3.6-27B-GPTQ-4bit` revision `bcfe8a7ec20eec6ce67ded4669819ae77e73af3a`（约 20 GB，prompt enhancement，当前 `use_pe=false` 可不用）
 - `face_detection_yunet_2023mar.onnx`（YuNet 人脸检测，232 KB，**已入库随发布包提供**，不需下载）
 - `lokCX/4x-Ultrasharp` 的 `4x-UltraSharp.pth`（约 67 MB，离线 MP4 专用 4× 超分模型，下载到 `deps/checkpoints/sr/`；缺失时自动回退到 2× bicubic 1248×720。环境自带 `spandrel 0.4.2` 加载，不需要 basicsr）
+- `th3w33knd/GFPGANv1.4` 的 `GFPGANv1.4.pth`（约 332 MB，离线 MP4 专用人脸修复模型，下载到 `deps/checkpoints/sr/`；同样由 `spandrel 0.4.2` 的 GFPGAN 架构加载；缺失时自动跳过人脸修复、仅保留超分输出）
 
 下载时务必清空代理变量（否则 localhost 与镜像请求会走代理）：
 `env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy python download_weights.py --skip-qwen`

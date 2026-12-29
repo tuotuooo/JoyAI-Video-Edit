@@ -2596,6 +2596,46 @@ class JoyOmniV2VStreamingSession:
             self._sr_upscaler = None
         return self._sr_upscaler
 
+    @torch.no_grad()
+    def _get_face_restorer(self):
+        """Lazily build the GFPGAN face restoration stage (offline HD export only)."""
+        if getattr(self, "_face_restorer_checked", False):
+            return getattr(self, "_face_restorer", None)
+        self._face_restorer_checked = True
+        self._face_restorer = None
+        mode = (os.environ.get("JOYOMNI_FACE_RESTORE", "0") or "0").strip().lower()
+        if mode in ("", "0", "off", "false", "none"):
+            return None
+        try:
+            from pathlib import Path
+
+            from xvideo.serving.face_restorer import (
+                FaceRestorer,
+                resolve_face_restore_path,
+            )
+
+            spec = (os.environ.get("JOYOMNI_FACE_RESTORE_MODEL", "") or "gfpgan").strip()
+            path = resolve_face_restore_path(spec)
+            if path is None or not Path(path).is_file():
+                print(f"#####[FACE-RESTORE] weights not found: {path} (spec={spec!r})", flush=True)
+                return None
+            onnx = os.environ.get(
+                "JOYOMNI_FACE_DETECTOR_ONNX",
+                str(Path(__file__).resolve().parents[2] / "deps" / "checkpoints" / "face_detection_yunet_2023mar.onnx"),
+            )
+            strength = float(os.environ.get("JOYOMNI_FACE_RESTORE_STRENGTH", "1.0") or 1.0)
+            self._face_restorer = FaceRestorer(
+                path, onnx, self.postprocess_device, strength=strength
+            )
+            print(
+                f"#####[FACE-RESTORE] enabled model={Path(path).name} strength={strength}",
+                flush=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"#####[FACE-RESTORE] init failed: {exc!r}", flush=True)
+            self._face_restorer = None
+        return self._face_restorer
+
     def _pack_decoded_pixels(
         self,
         decoded_pixels: torch.Tensor,
@@ -2680,6 +2720,26 @@ class JoyOmniV2VStreamingSession:
                 (_x.clamp_(0, 1).mul_(255.0).add_(0.5)).to(torch.uint8).contiguous()
             )
             del _x
+            # Face restoration (GFPGAN) on the super-resolved frame: the Sr
+            # stage recovers edges/texture but not facial structure (eyes, skin)
+            # from the tiny 624x360 DiT face. Offline-only alongside SR.
+            _fr = self._get_face_restorer()
+            if _fr is not None:
+                _t_fr = time.perf_counter()
+                try:
+                    frames_chw, _fr_n = _fr.restore_chw(frames_chw)
+                    if profile is not None:
+                        profile["face_restore_s"] = float(profile.get("face_restore_s", 0.0)) + (
+                            time.perf_counter() - _t_fr
+                        )
+                        profile["face_restore_n"] = int(profile.get("face_restore_n", 0)) + int(_fr_n)
+                    print(
+                        f"#####[FACE-RESTORE] chunk={chunk_idx} frames={frames_chw.shape[0]} restored={_fr_n} "
+                        f"t={time.perf_counter() - _t_fr:.2f}s",
+                        flush=True,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    print(f"#####[FACE-RESTORE] stage failed: {exc!r}", flush=True)
         elif static_hifi and _post_scale > 1:
             # Static-only highest-fidelity path (zero extra DiT/VAE compute):
             # fp32 bicubic enlargement (no fp16 rounding) + halo-free clamped

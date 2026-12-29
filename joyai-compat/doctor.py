@@ -101,12 +101,13 @@ def main() -> None:
     print(f"  MiMo-VL dir: {'OK' if mimo.is_dir() else 'MISSING'} {mimo}")
     check_file(CKPT / "face_detection_yunet_2023mar.onnx", "YuNet (required by face gate / ROI)")
     check_file(CKPT / "sr" / "4x-UltraSharp.pth", "SR 4x-UltraSharp (optional, offline HD export)")
+    check_file(CKPT / "sr" / "GFPGANv1.4.pth", "GFPGANv1.4 face restoration (optional, offline HD export)")
 
     section("environment for compatibility mode")
     for key in (
         "JOYOMNI_FP8_IMG", "JOYOMNI_FP8_TXT", "JOYOMNI_FA4_ATTN",
         "JOYOMNI_SAGE_ATTN",         "JOYOMNI_CUDA_GRAPH", "JOYOMNI_PE_BACKEND",
-        "JOYOMNI_DEVICE", "JOYOMNI_SR_MODE",
+        "JOYOMNI_DEVICE", "JOYOMNI_SR_MODE", "JOYOMNI_FACE_RESTORE",
     ):
         print(f"  {key}={os.environ.get(key, '<unset>')}")
 

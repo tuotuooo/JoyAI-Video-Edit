@@ -38,6 +38,14 @@
 - **配置**：`JOYOMNI_SR_MODE=offline`（默认）/`off`/`all`，`JOYOMNI_SR_MODEL=ultrasharp|x4plus|x2`，`JOYOMNI_SR_OUT_W/H=1920/1080`，`JOYOMNI_SR_DOWNSCALE=antialias|area`，`JOYOMNI_SR_POST_SHARP=0`
 - **配套**：`download_weights.py` 新增第 5 步下载超分权重；离线 finalize 排空超时由固定 20 s 改为按待处理帧数动态计算（超分开启时 2.5 s/帧），前端 finalize watchdog 同步放宽；简洁首页副标题标注 1920×1080
 
+## 离线人脸修复（GFPGAN v1.4，第三模型，2026-12-29）
+- **问题**：624×360 下 DiT 生成的人脸仅约 110×150 px，4× 超分只能放大现有边缘，脸仍是"油画平涂"，眼睛/眉毛/嘴唇缺少结构细节
+- **方案**：离线 HD 链路在超分之后新增 `deps/checkpoints/sr/GFPGANv1.4.pth`（332 MB，`spandrel` 加载 GFPGAN 架构，fp32，确定式 `randomize_noise=False`）：YuNet 5 点关键点 → 512×512 FFHQ 对齐 → GFPGAN 修复 → 逆变换 + 羽化椭圆蒙版回贴；`face_restorer.py` 封装，`joyomni_streaming.py` 超分分支调用，仅离线（`source=file`）生效，实时摄像头与帧率完全不变
+- **效果（同一 DiT 原始帧）**：修复前 1080p 人脸是色块状眼/眉/唇；修复后虹膜、高光、眉毛毛发、嘴唇纹理与皮肤过渡清晰可辨；对照图 `joyai-compat/hq_ab/face_restore/before_after_face.png`
+- **耗时**：首帧约 1.1 s（含模型加载/预热），稳态约 0.25 s/帧（超分 0.52 s/帧之外）；端到端 17 帧短测 1920×1080 MP4，finalize 排空 23.1 s，17/17 帧完成人脸修复
+- **配置**：`JOYOMNI_FACE_RESTORE=1`（默认开）/`0` 关闭；`JOYOMNI_FACE_RESTORE_MODEL=gfpgan`；`JOYOMNI_FACE_RESTORE_STRENGTH=1.0`（0–1 混合强度，蒙版回贴比例）；权重缺失或该帧未检测到人脸时自动原样透传
+- **已知待调**：GFPGAN 皮肤偏细腻、局部边缘偶有轻微"换脸感"，下一步可按反馈调混合强度、色彩匹配与时序稳定
+
 ## 简洁首页（默认 `/`）与高级原页面（`/advanced`）
 
 - **双视图路由**：`/` 为独立简洁首页，`body.landing-mode` 隐藏原页面所有顶层 UI（顶栏 / stage / cmdbar / lightbox），录制→逐帧进度→自动下载全程留在简洁页，不跳到复杂设置；`/advanced` 完整保留原实时编辑界面，通过 `history.pushState` / `popstate` 切换，刷新与前进后退均保持视图；返回简洁页时自动停止高级模式摄像头流，避免占用服务端 DirectShow 录制

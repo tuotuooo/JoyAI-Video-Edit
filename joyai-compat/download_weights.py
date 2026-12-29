@@ -116,13 +116,19 @@ def main() -> None:
         )
         log(f"Qwen ok: {qwen}")
 
-    log("5/5 offline HD super-resolution model 4x-UltraSharp (~67 MB)")
+    log("5/5 offline HD super-resolution (4x-UltraSharp ~67 MB) + face restoration (GFPGANv1.4 ~332 MB)")
     sr_path = hf_hub_download(
         repo_id="lokCX/4x-Ultrasharp",
         filename="4x-UltraSharp.pth",
         local_dir=str(CKPT / "sr"),
     )
     log(f"SR ok: {sr_path}")
+    gfp_path = hf_hub_download(
+        repo_id="th3w33knd/GFPGANv1.4",
+        filename="GFPGANv1.4.pth",
+        local_dir=str(CKPT / "sr"),
+    )
+    log(f"GFPGAN ok: {gfp_path}")
 
     log("checking sizes")
     verify("DiT", Path(dit), MIN_DIT_GIB)
@@ -130,12 +136,15 @@ def main() -> None:
     verify("MiMo", MIMO_DIR, MIN_MIMO_GIB)
     if not args.skip_qwen:
         verify("Qwen", QWEN_DIR, MIN_QWEN_GIB)
-    sr_file = CKPT / "sr" / "4x-UltraSharp.pth"
-    if not sr_file.is_file():
-        raise RuntimeError(f"SR weights missing: {sr_file}")
-    if sr_file.stat().st_size < 60 * 1024 * 1024:
-        raise RuntimeError(f"SR weights look incomplete ({sr_file.stat().st_size} B): {sr_file}")
-    log(f"  SR 4x-UltraSharp: {sr_file.stat().st_size / 1e6:.1f} MB")
+    for name, path, min_mb in (
+        ("4x-UltraSharp", CKPT / "sr" / "4x-UltraSharp.pth", 60),
+        ("GFPGANv1.4", CKPT / "sr" / "GFPGANv1.4.pth", 320),
+    ):
+        if not path.is_file():
+            raise RuntimeError(f"{name} weights missing: {path}")
+        if path.stat().st_size < min_mb * 1024 * 1024:
+            raise RuntimeError(f"{name} weights look incomplete ({path.stat().st_size} B): {path}")
+        log(f"  {name}: {path.stat().st_size / 1e6:.1f} MB")
     yunet = CKPT / "face_detection_yunet_2023mar.onnx"
     log(f"  YuNet onnx: {'OK' if yunet.is_file() else 'MISSING (must be committed in repo)'} {yunet}")
     log(f"all weights ready in {time.monotonic() - t0:.1f}s")
