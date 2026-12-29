@@ -30,6 +30,7 @@
 | `CUBLASLT_WORKSPACE_SIZE=256MiB` 反而略慢 | workspace 争抢 | 不设置 |
 | GPU 3D 引擎长期 95–98% | Windows 把 WDDM 下的 CUDA 计算计入 3D，Spark N1X 无独立 Compute 引擎计数 | 属正常算力满载，非图形渲染；加显存无法提帧率 |
 | 跨进程 A/B 同配置仍有约 23 dB 差异 | cuDNN/线程调度非确定性 | 逐位一致性改在内核级用 `torch.equal` 验证 |
+| 实时画面面部比离线 MP4 更清晰 | 前端 `sourceDetectionModes={camera:"near", file:"off"}` 且服务端对 file 输入把默认 `near` 降为 `off`，导致 `session.face_prior` 恒为 `None`，`_apply_bounded_sharpness` 跳过人脸 ROI（1.30–2.80×、±7.5/255），离线只剩全局 0.60–1.40×；同时 static-HIFI 路径也跳过了 bounded USM | 离线 file 会话增加非门禁的 YuNet 面部 ROI 追踪（每 4 帧，不拦截/不延迟编辑），门禁开启时也持续更新 `face_prior`；static-HIFI 同样应用 Y-only 限幅 USM 并传入 `face_prior` |
 
 ## Windows / 部署类
 
@@ -50,6 +51,7 @@
 
 - 切块自适应：`JOYOMNI_TILE_ADAPT=0`
 - 面部增强：`JOYOMNI_BOUNDED_SHARP=0 JOYOMNI_FACE_SHARP=0`
+- 亮度优先增强：`JOYOMNI_LUMA_ONLY_SHARP=0`（回到 RGB 空间增强）或 `JOYOMNI_LUMA_STRONG=0`（温和 Y-only）
 - 静态高保真：`JOYOMNI_STATIC_HIFI=0`
 - 帧缓存：`JOYOMNI_PROFILE=recompute`（或 `JOYOMNI_FRAME_CACHE=0`）
 - 无损调度：`JOYOMNI_DIRECT_COMMIT=0 JOYOMNI_SKIP_STORE_TAIL=0 JOYOMNI_STREAM_PRIORITY=-1`

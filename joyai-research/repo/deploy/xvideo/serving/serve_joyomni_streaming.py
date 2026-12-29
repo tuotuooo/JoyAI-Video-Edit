@@ -2086,11 +2086,16 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                                 frame, onnx_path=args.face_detector_onnx, score_thresh=fg_score)
                             if _gfaces:
                                 _bf = max(_gfaces, key=lambda r: r[2] * r[3])
-                                session.face_prior = (
+                                _prior = (
                                     (_bf[0] + _bf[2] * 0.5) / _gfw,
                                     (_bf[1] + _bf[3] * 0.5) / _gfh,
                                     min(_bf[2], _bf[3]) / min(_gfw, _gfh),
                                 )
+                                _old = getattr(session, "face_prior", None)
+                                session.face_prior = _prior
+                                if _old is None or any(abs(_a - _b) > 0.05 for _a, _b in zip(_prior, _old)):
+                                    print(f"#####[OFFLINE-FACE-ROI] face_prior=({_prior[0]:.3f},"
+                                          f"{_prior[1]:.3f},{_prior[2]:.3f})", flush=True)
                             elif getattr(session, "face_prior", None) is None:
                                 session.face_prior = (0.5, 0.5, 0.30)
                         gate_state["prior_check_i"] = (_ft + 1) % 4
