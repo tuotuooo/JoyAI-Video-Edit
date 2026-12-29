@@ -6,7 +6,7 @@
 
 全 bf16、全输出、无量化、无虚影的实时视频角色替换服务。动态逐帧走无损调度，静止画面走帧缓存 + 渐进高保真，画质不降。
 
-- **画质档位**：生成 624×360 / 2 步 / 全 bf16 DiT / 精确 KV store / 无 FP8 / 无局部合成 → 2× bicubic 至 1248×720，MJPEG q95；静态缓存命中后升级 fp32 bicubic + 限幅细节 + q98
+- **画质档位**：生成 624×360 / 2 步 / 全 bf16 DiT / 精确 KV store / 无 FP8 / 无局部合成 → 2× bicubic 至 1248×720，MJPEG q95；静态缓存命中后升级 fp32 bicubic + 限幅细节 + q98；**MP4 离线档 `JOYOMNI_OFFLINE_HQ=2`**（仅 `source=file`）：每帧 fp32 2× bicubic + 无光晕限幅细节 + 限幅 USM/人脸 ROI，输出 crf8 近无损 MP4，实时摄像头模式完全不变
 - **实测帧率**：动态 **8.4–9.3 fps**（GPU 算力上限），静止 **约 25 fps**（上行 24 fps 封顶）
 - **导入视频编辑**：支持上传 MP4 编辑并下载 MP4（`record_enabled: true`）
 - **桌面一键启动**：渐变色 logo exe（`releases/JoyAI-Video-Edit.exe`）
@@ -103,10 +103,11 @@ python joyai-compat/bench_ws.py --fps 30 --seconds 20 --warmup 2 --jitter 2
 
 - `JOYOMNI_PROFILE=maxmax`（默认）| `exact` | `recompute`：仅改变帧缓存严格度，不改变画质
 - 静态高保真：`JOYOMNI_STATIC_HIFI=1`、`STATIC_DETAIL=0.25`、`STATIC_JPEG_Q=98`
+- MP4 离线高保真：`JOYOMNI_OFFLINE_HQ=2`（1=fp32 bicubic，2=再加限幅细节；0=关闭，仅 `source=file` 生效）
 - 面部细节：全局限幅 USM `0.35/±2`，人脸 ROI `0.9/±4`
 - 录制：`--record-dir joyai-compat/recordings`、`--record-codec libx264`、`--record-bitrate 16000000`
 
-回退：增强前 `JOYOMNI_BOUNDED_SHARP=0 JOYOMNI_FACE_SHARP=0`；关静态高保真 `JOYOMNI_STATIC_HIFI=0`；关帧缓存 `JOYOMNI_PROFILE=recompute`；关无损调度 `JOYOMNI_DIRECT_COMMIT=0 JOYOMNI_SKIP_STORE_TAIL=0 JOYOMNI_STREAM_PRIORITY=-1`。
+回退：增强前 `JOYOMNI_BOUNDED_SHARP=0 JOYOMNI_FACE_SHARP=0`；关 MP4 离线高保真 `JOYOMNI_OFFLINE_HQ=0`；关静态高保真 `JOYOMNI_STATIC_HIFI=0`；关帧缓存 `JOYOMNI_PROFILE=recompute`；关无损调度 `JOYOMNI_DIRECT_COMMIT=0 JOYOMNI_SKIP_STORE_TAIL=0 JOYOMNI_STREAM_PRIORITY=-1`。
 
 ---
 

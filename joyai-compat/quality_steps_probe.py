@@ -64,6 +64,8 @@ async def run_one(
     tag: str = "",
     width: int = 624,
     height: int = 360,
+    upq: int = 95,
+    out_dir_override: Path | None = None,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     input_mp4 = rec / "input_0000.mp4"
@@ -77,8 +79,10 @@ async def run_one(
             if fi >= nframes:
                 break
             img = frame.to_image().convert("RGB")
+            if img.size != (width, height):
+                img = img.resize((width, height), Image.Resampling.BICUBIC)
             buf = io.BytesIO()
-            img.save(buf, "JPEG", quality=95)
+            img.save(buf, "JPEG", quality=upq)
             frames.append(buf.getvalue())
 
     sid = f"qprobe{tag}-s{steps}-{int(time.time())}"
@@ -93,7 +97,7 @@ async def run_one(
             "height": height,
             "num_inference_steps": steps,
             "use_pe": False,
-            "detection_mode": "near",
+            "detection_mode": "off",
             "seed": 42,
             "output_quality": 95,
             "fps": 24,
@@ -171,6 +175,8 @@ def main() -> None:
     p.add_argument("--tag", default="")
     p.add_argument("--width", type=int, default=624)
     p.add_argument("--height", type=int, default=360)
+    p.add_argument("--upq", type=int, default=95, help="uplink JPEG quality (4:2:0)")
+    p.add_argument("--out", type=Path, default=None, help="output directory")
     args = p.parse_args()
     ref_override = args.ref_file
     if args.ref_crop and ref_override is None:
@@ -178,8 +184,9 @@ def main() -> None:
     for s in [int(x) for x in args.steps.split(",")]:
         tag = args.tag
         asyncio.run(run_one(
-            args.rec, s, args.frames, Path(f"qprobe{tag}"),
+            args.rec, s, args.frames, args.out or Path(f"qprobe{tag}"),
             ref_override=ref_override, tag=tag, width=args.width, height=args.height,
+            upq=args.upq,
         ))
 
 

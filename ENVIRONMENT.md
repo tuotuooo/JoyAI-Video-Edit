@@ -56,10 +56,11 @@
 - `JOYOMNI_PROFILE=maxmax`（默认）| `exact` | `recompute`：只改变帧缓存严格度，不改变画质
 - 全输出画质：624×360 / 2 步 / 全 bf16 DiT（无 FP8）/ 精确 KV store / `first` 静态文本 / VAE fp16 / 2× bicubic → 1248×720 / MJPEG q95 / 上行 q0.95
 - 帧缓存与静态高保真：`JOYOMNI_FRAME_CACHE=1`、`TOL=0.6`、`JOYOMNI_STATIC_HIFI=1`、`STATIC_DETAIL=0.25`、`STATIC_JPEG_Q=98`
+- MP4 离线高保真：`JOYOMNI_OFFLINE_HQ=2`（仅 `source=file` 会话，fp32 2× bicubic + 无光晕限幅细节 + 限幅 USM/人脸 ROI；实时摄像头不受影响）
 - 面部细节：`JOYOMNI_BOUNDED_SHARP=0.35`、`BOUNDED_CAP=2.0`、`FACE_SHARP=0.9`、`FACE_CAP=4.0`
 - 录制：`--record-dir joyai-compat/recordings`、`--record-codec libx264`、`--record-bitrate 16000000`；`source=file` 会话用 crf8 近无损 MP4
 
-一键回退：`JOYOMNI_BOUNDED_SHARP=0 JOYOMNI_FACE_SHARP=0`（增强前）；
+一键回退：`JOYOMNI_BOUNDED_SHARP=0 JOYOMNI_FACE_SHARP=0`（增强前）；`JOYOMNI_OFFLINE_HQ=0`（MP4 离线高保真关）；
 `JOYOMNI_STATIC_HIFI=0`（静态高保真关）；`JOYOMNI_PROFILE=recompute`（帧缓存关）；
 `JOYOMNI_DIRECT_COMMIT=0 JOYOMNI_SKIP_STORE_TAIL=0 JOYOMNI_STREAM_PRIORITY=-1`（无损调度回退）。
 

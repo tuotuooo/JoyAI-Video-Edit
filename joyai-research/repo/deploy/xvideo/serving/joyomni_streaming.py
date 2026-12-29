@@ -2530,6 +2530,16 @@ class JoyOmniV2VStreamingSession:
         _post_scale = float(os.environ.get("JOYOMNI_POST_SCALE", "1") or 1)
         _post_usm = 0.0 if _local_comp else float(os.environ.get("JOYOMNI_POST_USM", "0") or 0)
         _post_usm2 = 0.0 if _local_comp else float(os.environ.get("JOYOMNI_POST_USM2", "0") or 0)
+        # Offline MP4 sessions (source=file) have no real-time fps target:
+        # JOYOMNI_OFFLINE_HQ=1 promotes the 2x enlargement to fp32 bicubic;
+        # =2 also adds the halo-free clamped local-detail gain before the
+        # bounded USM + face ROI. Live camera sessions are never affected.
+        _offline_hq = 0
+        if self.runtime.lossless_output:
+            try:
+                _offline_hq = max(0, min(2, int(os.environ.get("JOYOMNI_OFFLINE_HQ", "0") or 0)))
+            except ValueError:
+                _offline_hq = 0
         frames_chw = None
         if static_hifi and _post_scale > 1:
             # Static-only highest-fidelity path (zero extra DiT/VAE compute):
@@ -2564,8 +2574,13 @@ class JoyOmniV2VStreamingSession:
         elif _post_scale > 1 or _post_usm > 0 or _post_usm2 > 0:
             # Fast fp16 chain directly on the decoded tensor: avoids the old
             # u8 -> fp32 round-trip and CHW/NHWC transposes (~2-3x cheaper).
+            # Offline HQ promotes only this enlargement to fp32; the bounded
+            # USM + face ROI below still runs on uint8 with ±2/±4 clamps.
             _pc = torch.nn.functional
-            _x = decoded_pixels.to(device=post_device, dtype=torch.float16)
+            _x = decoded_pixels.to(
+                device=post_device,
+                dtype=torch.float32 if _offline_hq else torch.float16,
+            )
             _x = (_x * 0.5 + 0.5).clamp_(0, 1)
             if _x.dim() == 5:
                 _x = _x[0]
@@ -2631,6 +2646,20 @@ class JoyOmniV2VStreamingSession:
                 ).view(1, 1, 5, 5) / 256.0
                 _b2 = _pc.conv2d(_x, _k2.repeat(_c, 1, 1, 1), padding=2, groups=_c)
                 _x = _x + (_post_usm2 / 100.0) * _gain * (_x - _b2)
+            if _offline_hq >= 2 and _post_scale > 1:
+                _detail = float(os.environ.get("JOYOMNI_STATIC_DETAIL", "0.25") or 0)
+                if _detail > 0:
+                    _dk = torch.tensor(
+                        [[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]],
+                        device=_x.device, dtype=_x.dtype,
+                    ).view(1, 1, 3, 3) / 16.0
+                    _blur = _pc.conv2d(_x, _dk.repeat(_c, 1, 1, 1), padding=1, groups=_c)
+                    _mx = -_pc.max_pool2d(-_x, 3, 1, 1)
+                    _mn = _pc.max_pool2d(_x, 3, 1, 1)
+                    _rng = (_mx - _mn) * 255.0
+                    _gate = _rng / (_rng + 8.0)
+                    _x = (_x + _detail * _gate * (_x - _blur)).clamp(_mn, _mx)
+                    del _blur, _mx, _mn, _rng, _gate, _dk
             frames_chw = (_x.clamp_(0, 1).float().mul_(255.0).add_(0.5)).to(torch.uint8).contiguous()
             del _x
         else:

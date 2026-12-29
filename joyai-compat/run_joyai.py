@@ -113,6 +113,11 @@ ENV = {
     "JOYOMNI_STATIC_DETAIL": "0.25",
     "JOYOMNI_STATIC_JPEG_Q": "98",
     "JOYOMNI_STATIC_JPEG_444": "0",
+    # Offline MP4 / imported-file sessions (source=file) have no realtime fps
+    # constraint: 1 = fp32 2x bicubic (vs fp16), 2 = + halo-free clamped local
+    # detail before the bounded USM + face ROI. A/B: lap_var 23.6->26.8 (+14%),
+    # flat_noise down, overshoot 0%. Live camera sessions are untouched.
+    "JOYOMNI_OFFLINE_HQ": "2",
     # browser uplink JPEG quality tier ("高"/auto-high was 0.6)
     "JOYOMNI_UI_UPLINK_QUALITY": "0.95",
     # browser downlink quality tiers: UI Q_TIERS=[20,40,60] capped even "auto"
@@ -300,7 +305,9 @@ def main() -> None:
         if os.environ.get("JOYOMNI_STATIC_HIFI", "1") == "1"
         else ""
     )
-    print(f"[compat] quality preset: first-capture static text KV + 2-step + exact KV store + FULL BF16, 624x360 @24fps ({_post_desc}, output 1248x720, MJPEG q95 both ways, VAE fp16{_static_desc})")
+    _hq = os.environ.get("JOYOMNI_OFFLINE_HQ", "2")
+    _hq_desc = f"; offline-mp4 HQ={_hq}" if _hq != "0" else ""
+    print(f"[compat] quality preset: first-capture static text KV + 2-step + exact KV store + FULL BF16, 624x360 @24fps ({_post_desc}, output 1248x720, MJPEG q95 both ways, VAE fp16{_static_desc}{_hq_desc})")
     print(f"[compat] launch: {ENTRY} {' '.join(args)}")
     runpy.run_path(str(ENTRY), run_name="__main__")
 

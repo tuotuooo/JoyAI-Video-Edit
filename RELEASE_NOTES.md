@@ -40,6 +40,13 @@
 - 复用既有链路：`handleVideoFileChange` → `loadVideoFile` → `send()` → `source=file` 逐帧送 → `finalize_recording` → `/download_last`
 - 自定义入口：`joyai-research/repo/deploy/static/index.html` 脚本顶部的 `LANDING_CONFIG`（标题、副标题、录制秒数、默认指令、预设列表、自动下载开关）
 
+## MP4 离线画质档 `JOYOMNI_OFFLINE_HQ=2`（仅 `source=file`）
+
+- MP4 录制/导入没有实时 fps 约束，把此前只给「静态缓存命中」的最高保真后处理扩展到**每一帧**，且零 DiT/VAE 额外算力：fp32 2× bicubic（替代 fp16）+ 无光晕 3×3 限幅细节 `0.25` + 既有全局限幅 USM `0.35/±2` 与人脸 ROI `0.9/±4`；输出录制本就是 crf8 近无损
+- 真实录制会话 A/B（`quality_steps_probe.py` + `frame_metrics.py`，同 seed / 同输入帧）：`lap_var 23.6 → 26.8 (+13.6%)`、`flat_noise 0.473 → 0.430`、`overshoot 0%`；视觉上眼镜框、眉眼、发丝、衣领纹理明显更清晰且无白边
+- 同批验证否决项：上行 JPEG q95→q98 输出逐位一致（2 步 DiT 抹平输入量化差）；历史 A/B 已否决 4 步、816×456 以上生成分辨率（角色崩坏）、q100 4:4:4（色边）、多噪声平均（糊五官）
+- 实时摄像头 `/advanced` 模式完全不受影响；一键回退 `JOYOMNI_OFFLINE_HQ=0`
+
 ## 进度主线（按提交）
 
 `7d8d2f4` 全 bf16 maxmax 基线 → `aa9a86a` / `1e8ac51` 逐位无损调度（VAE 融合范数、融合 KV、direct commit、skip store tail、QKV scatter）→ `9efb3e7` 帧缓存 + `maxmax/exact/recompute` 命名档位 → `2d5319f` 静态渐进高保真 → `22c9aa5` 录制与下载修复 → `930ff22` 无光晕面部限幅增强 → `3f672aa` 渐变 logo 桌面启动器
