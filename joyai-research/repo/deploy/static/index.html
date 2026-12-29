@@ -241,6 +241,11 @@
     .ld-preset:hover { border-color: var(--ld-violet); color: var(--ld-violet); }
     .ld-preset.on { color: #fff; border-color: var(--ld-violet); background: var(--ld-violet); box-shadow: 0 4px 12px rgba(124,58,237,.28); }
     .ld-preset.has-ref::before { content: "📎 "; }
+    .ld-preset.ld-random { color: #5b21b6; font-weight: 720; border-color: #c4b5fd;
+      background: linear-gradient(135deg, #f5f3ff 0%, #eff6ff 55%, #ecfdf5 100%); }
+    .ld-preset.ld-random:hover { border-color: var(--ld-violet); background: #ede9fe; color: #4c1d95; }
+    .ld-preset.ld-random.on { color: #fff; border-color: transparent; background: var(--ld-grad);
+      box-shadow: 0 4px 14px rgba(124,58,237,.32); }
     .ld-prompt-row { display: flex; gap: 10px; align-items: stretch; }
     .ld-prompt { flex: 1 1 auto; min-width: 0; resize: vertical; min-height: 58px; max-height: 140px; font: inherit; font-size: 13px;
       line-height: 1.5; color: #1f2937; background: #fbfbfd; border: 1px solid #e5e7eb; border-radius: 12px; padding: 10px 13px; outline: none; }
@@ -309,7 +314,7 @@
     </div>
 
     <div class="ld-section">
-      <div class="ld-section-label">换装设定 <span class="ld-hint">选一个预设，或写自己的指令</span></div>
+      <div class="ld-section-label">换装设定 <span class="ld-hint">选预设 / 抽「随机玩法」，或写自己的指令</span></div>
       <div id="ldPresets" class="ld-presets"></div>
     </div>
     <div class="ld-section">
@@ -475,6 +480,31 @@ const LANDING_CONFIG = {
   recordSeconds: 10,
   autoDownload: true,
   defaultPrompt: "将主角替换为参考图片中的角色。",
+  randomFun: {
+    label: "🎲 随机玩法",
+    prompts: [
+      "将主角替换为参考图片中的角色。",
+      "将主角替换为参考图片中的角色，保持原有动作与表情。",
+      "把画面中的主角换成参考图片里的角色，动作和镜头保持不变。",
+      "将主角替换为参考图片中的角色，画面其余部分保持不变。",
+      "用参考图片中的角色替换主角，自然融入当前场景的光照。",
+      "将主角替换为参考图片中的角色，保持面部清晰、比例自然。",
+      "把主角换成参考图片里的角色，保留原视频的动作、表情和背景。",
+      "将画面中的主角替换为参考图里的角色，衔接自然，不改变镜头运动。",
+      "将主角替换为参考图片中的角色，并给主角戴上一副黑色墨镜。",
+      "将主角替换为参考图片中的角色，画面渲染为3D动画电影风格。",
+      "将主角替换为参考图片中的角色，画面渲染为日式动漫赛璐璐风格。",
+      "将主角替换为参考图片中的角色，并变成乐高积木小人。",
+      "将主角替换为参考图片中的角色，把背景换成阳光热带海滩。",
+      "将主角替换为参考图片中的角色，把背景换成新中式客厅。",
+      "将主角替换为参考图片中的角色，画面转为梵高厚涂油画风格。",
+      "将主角替换为参考图片中的角色，并给主角加上一对金色圆环耳环。",
+      "将主角替换为参考图片中的角色，整体变成白色大理石雕塑质感。",
+      "将主角替换为参考图片中的角色，背景换成荒凉空旷的沙漠。",
+      "将主角替换为参考图片中的角色，并戴上写着“京东”的红色鸭舌帽。",
+      "将主角替换为参考图片中的角色，整体渲染为16色像素画风格。",
+    ],
+  },
   presets: [
     { key: "replace_person", label: "角色替换 · 参考图 1", group: "角色替换", presetIndex: 0 },
     { key: "change_clothes", label: "实时换装 · 白 T 恤", group: "实时换装", title: "白T恤" },
@@ -2745,7 +2775,13 @@ async function fetchAndShowResult() {
         triggerBrowserDownload(resultBlobUrl, "joyai_tryon_" + Date.now() + ".mp4");
         showOutputToast("✨ 换装完成，MP4 已开始下载", 5000);
       }
-      landingStatus("✨ 换装完成，成品 MP4 已自动下载；可继续录制或导入新视频", 100);
+      if (landingRandomMode && LANDING_CONFIG.randomFun) {
+        rollLandingRandom({ keepStatus: true });
+        landingStatus("✨ 换装完成，成品 MP4 已自动下载；🎲 下一组随机已就绪（人物 #" +
+          (landingRandomCurrent ? landingRandomCurrent.personNo : "") + "），直接再录制或导入即可", 100);
+      } else {
+        landingStatus("✨ 换装完成，成品 MP4 已自动下载；可继续录制或导入新视频", 100);
+      }
     }
   } catch (err) {
     if (myEpoch !== resultEpoch) return;
@@ -3021,7 +3057,61 @@ let landingTimer = null;
 let landingCancel = false;
 let landingRefDataUrl = null;
 let landingProgressTimer = null;
+let landingRandomMode = false;
+let landingRandomToken = 0;
+let landingRandomReady = null;
+let landingRandomCurrent = null;
+let landingLastRandom = { person: -1, prompt: -1 };
 const ld = (id) => document.getElementById(id);
+
+function pickLandingRandomIndex(len, last) {
+  if (len <= 1) return 0;
+  let i = Math.floor(Math.random() * len);
+  if (i === last) i = (i + 1 + Math.floor(Math.random() * (len - 1))) % len;
+  return i;
+}
+function setLandingRandomActive(on) {
+  landingRandomMode = !!on;
+  const rbtn = ld("ldRandomBtn");
+  if (rbtn) rbtn.classList.toggle("on", !!on);
+}
+function rollLandingRandom(opts) {
+  opts = opts || {};
+  const cfg = LANDING_CONFIG.randomFun || {};
+  const persons = (typeof REFERENCE_ROWS !== "undefined") ? REFERENCE_ROWS.flat() : [];
+  const prompts = (Array.isArray(cfg.prompts) && cfg.prompts.length) ? cfg.prompts : [LANDING_CONFIG.defaultPrompt];
+  if (!persons.length) return Promise.resolve(null);
+  const pi = pickLandingRandomIndex(persons.length, landingLastRandom.person);
+  const ti = pickLandingRandomIndex(prompts.length, landingLastRandom.prompt);
+  landingLastRandom = { person: pi, prompt: ti };
+  const person = persons[pi];
+  const prompt = prompts[ti];
+  const token = ++landingRandomToken;
+  landingRandomCurrent = { personNo: pi + 1, prompt };
+  setLandingRandomActive(true);
+  const presetsEl = ld("ldPresets");
+  if (presetsEl) {
+    for (const el of presetsEl.querySelectorAll(".ld-preset")) {
+      el.classList.toggle("on", el.id === "ldRandomBtn");
+    }
+  }
+  if (ld("ldPrompt")) ld("ldPrompt").value = prompt;
+  if (ld("ldRefName")) ld("ldRefName").textContent = "🎲 人物 #" + (pi + 1);
+  if (!opts.keepStatus) landingStatus("🎲 随机到：人物 #" + (pi + 1) + " + 新提示词，正在加载参考图…", 0);
+  landingRandomReady = loadReferenceImage(person.ref_url).then((dataUrl) => {
+    if (token !== landingRandomToken) return null;
+    landingRefDataUrl = dataUrl;
+    if (!opts.keepStatus) landingStatus("🎲 随机到：人物 #" + (pi + 1) + " · " + prompt, 100);
+    return dataUrl;
+  }).catch(() => {
+    if (token === landingRandomToken) {
+      landingRefDataUrl = null;
+      if (!opts.keepStatus) landingStatus("随机人物参考图加载失败，请再点一次「🎲 随机玩法」。", 0, true);
+    }
+    return null;
+  });
+  return landingRandomReady;
+}
 
 function landingStatus(text, pct, isErr) {
   const box = ld("ldStatus"), txt = ld("ldStatusText"), bar = ld("ldBar");
@@ -3226,6 +3316,9 @@ function startLandingRecording() {
   });
 }
 function applyLandingCase(item, btn) {
+  landingRandomToken += 1;
+  landingRandomReady = null;
+  setLandingRandomActive(false);
   const presets = ld("ldPresets");
   if (presets) {
     for (const el of presets.querySelectorAll(".ld-preset")) el.classList.toggle("on", el === btn);
@@ -3246,8 +3339,11 @@ function applyLandingCase(item, btn) {
     landingStatus("参考图加载失败，可手动上传参考图或继续。", 0, true);
   });
 }
-function runLandingJob(file, knownSec) {
+async function runLandingJob(file, knownSec) {
   if (!file) return;
+  if (landingRandomMode && landingRandomReady) {
+    try { await landingRandomReady; } catch (e) {}
+  }
   landingKnownDuration = Number(knownSec) || 0;
   landingAutoMode = true;
   landingStatus("视频已就绪，正在启动换装…", 2);
@@ -3304,6 +3400,16 @@ function initLanding() {
   const presets = ld("ldPresets");
   if (presets && Array.isArray(LANDING_CONFIG.presets)) {
     presets.innerHTML = "";
+    if (LANDING_CONFIG.randomFun && Array.isArray(LANDING_CONFIG.randomFun.prompts) && LANDING_CONFIG.randomFun.prompts.length) {
+      const rbtn = document.createElement("button");
+      rbtn.type = "button";
+      rbtn.id = "ldRandomBtn";
+      rbtn.className = "ld-preset ld-random";
+      rbtn.textContent = LANDING_CONFIG.randomFun.label || "🎲 随机玩法";
+      rbtn.title = "随机抽一个参考人物 + 一条提示词；每次点击重抽，每完成一次自动换下一组";
+      rbtn.addEventListener("click", () => { rollLandingRandom(); });
+      presets.appendChild(rbtn);
+    }
     for (const p of LANDING_CONFIG.presets) {
       const group = PROMPT_GROUPS.find((g) => g.label === p.group || g.key === p.key);
       if (!group) continue;
@@ -3361,9 +3467,20 @@ function initLanding() {
     if (file) runLandingJob(file);
   });
   const refInput = ld("ldRefImage"), refName = ld("ldRefName");
+  const ldPromptInput = ld("ldPrompt");
+  if (ldPromptInput) ldPromptInput.addEventListener("input", () => {
+    if (landingRandomMode) {
+      landingRandomToken += 1;
+      landingRandomReady = null;
+      setLandingRandomActive(false);
+    }
+  });
   if (refInput) refInput.addEventListener("change", () => {
     const file = refInput.files && refInput.files[0];
     if (!file) return;
+    landingRandomToken += 1;
+    landingRandomReady = null;
+    setLandingRandomActive(false);
     const reader = new FileReader();
     reader.onload = () => {
       landingRefDataUrl = String(reader.result || "");
