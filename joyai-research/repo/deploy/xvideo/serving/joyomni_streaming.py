@@ -2010,7 +2010,8 @@ class JoyOmniV2VStreamingSession:
         with _pp_stream_ctx:
             _consume_on_current_stream(ready_event, pixels)
             packed = self._pack_decoded_pixels(
-                pixels, profile=None, chunk_idx=chunk_idx, static_hifi=True
+                pixels, profile=None, chunk_idx=chunk_idx, static_hifi=True,
+                face_prior=getattr(self, "face_prior", None),
             )
         if not packed or self._frame_cache_state is None or self._frame_cache_state[0] != digests:
             return
@@ -2756,9 +2757,11 @@ class JoyOmniV2VStreamingSession:
                 frames_chw, decoded_pixels, source_frames, face_prior=face_prior
             )
 
-        # Static-only extreme fidelity already has its own halo-free detail
-        # path (fp32 bicubic + clamped detail + q98); leave it untouched.
-        if not static_hifi and os.environ.get("JOYOMNI_BOUNDED_SHARP", "0.35") != "0":
+        # Static-HIFI supplies fp32 bicubic + halo-free clamped detail + q98;
+        # applying the same luminance-first bounded USM + face ROI keeps static
+        # anchors at the same dermal/edge fidelity as dynamic frames (and avoids
+        # a visible sharpness jump when motion resumes).
+        if os.environ.get("JOYOMNI_BOUNDED_SHARP", "0.35") != "0":
             frames_chw = self._apply_bounded_sharpness(frames_chw, face_prior=face_prior)
 
         if self.runtime.lossless_output or self.settings.output_codec == "h264":

@@ -2074,12 +2074,35 @@ def create_app(args: argparse.Namespace) -> FastAPI:
 
                         full_body_gate_pending = False
 
+                    if not gate_on and not face_gate_pending and session is not None:
+                        # Offline file imports intentionally disable the face GATE
+                        # (no startup hold / edit rejection), but the face ROI is
+                        # still required for bounded facial detail. Track the face
+                        # center cheaply without gating so offline MP4 gets the
+                        # same facial sharpness boost as live camera sessions.
+                        _ft = gate_state.get("prior_check_i", 0)
+                        if _ft == 0 and args.face_detector_onnx:
+                            _gfaces, _gfw, _gfh = _detect_gate_faces(
+                                frame, onnx_path=args.face_detector_onnx, score_thresh=fg_score)
+                            if _gfaces:
+                                _bf = max(_gfaces, key=lambda r: r[2] * r[3])
+                                session.face_prior = (
+                                    (_bf[0] + _bf[2] * 0.5) / _gfw,
+                                    (_bf[1] + _bf[3] * 0.5) / _gfh,
+                                    min(_bf[2], _bf[3]) / min(_gfw, _gfh),
+                                )
+                            elif getattr(session, "face_prior", None) is None:
+                                session.face_prior = (0.5, 0.5, 0.30)
+                        gate_state["prior_check_i"] = (_ft + 1) % 4
+
                     if gate_on and not face_gate_pending:
                         _tick = gate_state.get("person_check_i", 0)
                         _fresh = _tick == 0 or gate_state.get("absent_hold")
                         if _fresh:
                             _gfaces, _gfw, _gfh = _detect_gate_faces(frame, onnx_path=args.face_detector_onnx, score_thresh=fg_score)
-                            if _gfaces and os.environ.get("JOYOMNI_LOCAL_COMP", "0") == "1":
+                            if _gfaces:
+                                # Always track the detected face for the bounded
+                                # facial sharpness ROI (not only for local comp).
                                 _bf = max(_gfaces, key=lambda r: r[2] * r[3])
                                 session.face_prior = (
                                     (_bf[0] + _bf[2] * 0.5) / _gfw,
