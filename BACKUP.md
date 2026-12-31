@@ -12,7 +12,7 @@
 |---|---|---|---|
 | A1 | 模型权重根目录 | `C:\Users\asus\WorkBuddy\2026-12-21-15-32-09\joyai-research\repo\deploy\deps\checkpoints\` | 67.78 GiB / 100 文件 |
 | A2 | ARM64 Python 环境 | `C:\cuiarm\ComfyUI_windows_portable\python_embeded\` | 3.88 GiB / 70,063 文件 |
-| A3 | 发布归档 + 启动器 + 校验和 | `C:\Users\asus\WorkBuddy\2026-12-21-15-32-09\releases\`（`JoyAI-Video-Edit-v1.1-maxmax.zip`、`JoyAI-Video-Edit.exe`、`SHA256SUMS.txt`） | 31.8 MB |
+| A3 | 发布归档 + 启动器 + 校验和 | `C:\Users\asus\WorkBuddy\2026-12-21-15-32-09\releases\`（`JoyAI-Video-Edit-v1.1-maxmax.zip`、`JoyAI-Video-Edit.exe`、`SHA256SUMS.txt`） | 36.4 MB |
 
 A1 明细（可按需只拷其中一部分）：
 
