@@ -192,6 +192,12 @@ ENV = {
     "JOYOMNI_FACE_RESTORE": "1",
     "JOYOMNI_FACE_RESTORE_MODEL": "gfpgan",
     "JOYOMNI_FACE_RESTORE_STRENGTH": "1.0",
+    # Extra information source: the client sends an auxiliary full-resolution
+    # copy of each imported source frame; wherever the edit did not change the
+    # scene, the true source pixels replace the DiT-rendered background.
+    # Set JOYOMNI_HI_REF=0 to disable (or tune STRENGTH 0..1).
+    "JOYOMNI_HI_REF": "1",
+    "JOYOMNI_HI_REF_STRENGTH": "1.0",
 }
 
 DEFAULT_ARGS = [

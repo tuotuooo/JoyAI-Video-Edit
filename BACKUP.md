@@ -12,7 +12,7 @@
 |---|---|---|---|
 | A1 | 模型权重根目录 | `C:\Users\asus\WorkBuddy\2026-12-21-15-32-09\joyai-research\repo\deploy\deps\checkpoints\` | 67.78 GiB / 100 文件 |
 | A2 | ARM64 Python 环境 | `C:\cuiarm\ComfyUI_windows_portable\python_embeded\` | 3.88 GiB / 70,063 文件 |
-| A3 | 发布归档 + 启动器 + 校验和 | `C:\Users\asus\WorkBuddy\2026-12-21-15-32-09\releases\`（`JoyAI-Video-Edit-v1.0-maxmax.zip`、`JoyAI-Video-Edit.exe`、`SHA256SUMS.txt`） | 31.8 MB |
+| A3 | 发布归档 + 启动器 + 校验和 | `C:\Users\asus\WorkBuddy\2026-12-21-15-32-09\releases\`（`JoyAI-Video-Edit-v1.1-maxmax.zip`、`JoyAI-Video-Edit.exe`、`SHA256SUMS.txt`） | 31.8 MB |
 
 A1 明细（可按需只拷其中一部分）：
 
@@ -39,7 +39,7 @@ A2 明细：`Lib\` 3.85 GiB / 69,984 文件（含 ARM64 专用 `torch 2.16.0.dev
 
 - `.git\`、`.workbuddy\`、日志（`launcher_server.log` / `launcher_error.log`）、探针输出、`__pycache__`：源码与文档都在 A3 压缩包内
 - 系统 CUDA 13.4 驱动、显示驱动：随目标机硬件安装，不随 U 盘迁移
-- 桌面上的 `JoyAI-Video-Edit.exe` 与 `JoyAI-Video-Edit-v1.0-maxmax.zip` 是 A3 的副本，不用重复拷
+- 桌面上的 `JoyAI-Video-Edit.exe` 与 `JoyAI-Video-Edit-v1.1-maxmax.zip` 是 A3 的副本，不用重复拷
 
 ---
 
@@ -66,7 +66,7 @@ A2 明细：`Lib\` 3.85 GiB / 69,984 文件（含 ARM64 专用 `torch 2.16.0.dev
 
 **前提**：硬件与系统/驱动需与本机等效（RTX Spark N1X / `sm_121`、CUDA 13.4 可用；加显存不提帧率）。
 
-1. **解压发布归档** A3 的 `JoyAI-Video-Edit-v1.0-maxmax.zip` 到目标目录 `<ROOT>`（内含 `joyai-compat\`、`joyai-research\`、`DEPLOY.md` 等），把 `JoyAI-Video-Edit.exe` 和 `SHA256SUMS.txt` 放在 `<ROOT>\releases\`。
+1. **解压发布归档** A3 的 `JoyAI-Video-Edit-v1.1-maxmax.zip` 到目标目录 `<ROOT>`（内含 `joyai-compat\`、`joyai-research\`、`DEPLOY.md` 等），把 `JoyAI-Video-Edit.exe` 和 `SHA256SUMS.txt` 放在 `<ROOT>\releases\`。
 2. **还原权重** A1 到：
    ```
    <ROOT>\joyai-research\repo\deploy\deps\checkpoints\
@@ -74,7 +74,7 @@ A2 明细：`Lib\` 3.85 GiB / 69,984 文件（含 ARM64 专用 `torch 2.16.0.dev
    保持 `JoyAI-Video-Edit\`、`MiMo-VL-7B-RL-2508\`、`Qwen3.6-27B-GPTQ-Int4-FOEM\` 三层子目录名不变，并保留 `face_detection_yunet_2023mar.onnx`。
 3. **还原 Python 环境** A2 到原路径 `C:\cuiarm\ComfyUI_windows_portable\python_embeded\`。若放到别处（如 `D:\apps\python_embeded\`），在 exe 同目录建 `joyai.env`：
    ```ini
-   JOYAI_PROJECT_ROOT=D:\apps\JoyAI-Video-Edit-v1.0-maxmax
+   JOYAI_PROJECT_ROOT=D:\apps\JoyAI-Video-Edit-v1.1-maxmax
    JOYAI_PYTHON=D:\apps\python_embeded\python.exe
    JOYOMNI_PROFILE=maxmax
    ```

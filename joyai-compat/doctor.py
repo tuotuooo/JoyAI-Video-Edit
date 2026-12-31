@@ -108,6 +108,7 @@ def main() -> None:
         "JOYOMNI_FP8_IMG", "JOYOMNI_FP8_TXT", "JOYOMNI_FA4_ATTN",
         "JOYOMNI_SAGE_ATTN",         "JOYOMNI_CUDA_GRAPH", "JOYOMNI_PE_BACKEND",
         "JOYOMNI_DEVICE", "JOYOMNI_SR_MODE", "JOYOMNI_FACE_RESTORE",
+        "JOYOMNI_HI_REF", "JOYOMNI_HI_REF_STRENGTH",
     ):
         print(f"  {key}={os.environ.get(key, '<unset>')}")
 

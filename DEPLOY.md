@@ -1,4 +1,4 @@
-# 从零复刻部署指南（v1.0-maxmax）
+# 从零复刻部署指南（v1.1-maxmax）
 
 本文件回答「拿到发布包后，能否在真实机器上复刻出同一套服务」。结论先说在前面：
 
@@ -57,7 +57,7 @@ env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy \
 或双击 `releases/JoyAI-Video-Edit.exe`（本地也有 `dist/` 与桌面同名文件，可复制到 `<ROOT>` 旁）。若新机器上路径不同，在 exe 同目录放 `joyai.env`：
 
 ```ini
-JOYAI_PROJECT_ROOT=D:\apps\JoyAI-Video-Edit-v1.0-maxmax
+JOYAI_PROJECT_ROOT=D:\apps\JoyAI-Video-Edit-v1.1-maxmax
 JOYAI_PYTHON=D:\apps\ComfyUI_windows_portable\python_embeded\python.exe
 JOYOMNI_PROFILE=maxmax
 ```

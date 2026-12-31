@@ -192,18 +192,18 @@
     #landing.hidden { display: none; }
     /* Simple mode is a full page, not an overlay: hide the entire advanced UI. */
     body.landing-mode > :not(#landing):not(script):not(style) { display: none !important; }
-    .ld-card { width: 100%; max-width: 780px; background: rgba(255,255,255,.94); border: 1px solid rgba(124,58,237,.14);
+    .ld-card { width: 100%; max-width: 1120px; background: rgba(255,255,255,.94); border: 1px solid rgba(124,58,237,.14);
       border-radius: 26px; box-shadow: 0 24px 70px rgba(37,99,235,.12), 0 2px 8px rgba(0,0,0,.04);
-      padding: 30px 34px 26px; backdrop-filter: blur(10px); }
-    .ld-hero { display: flex; align-items: center; gap: 16px; margin-bottom: 22px; }
+      padding: 26px 30px 22px; backdrop-filter: blur(10px); }
+    .ld-hero { display: flex; align-items: center; gap: 16px; margin-bottom: 16px; }
     .ld-logo { width: 60px; height: 60px; border-radius: 16px; flex: 0 0 auto; box-shadow: 0 8px 22px rgba(124,58,237,.28); }
     .ld-hero h1 { margin: 0; font-size: 26px; font-weight: 800; letter-spacing: -.4px;
       background: var(--ld-grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
     .ld-hero .ld-sub { margin: 5px 0 0; font-size: 13px; color: #6b7280; line-height: 1.45; }
     .ld-hero .ld-badge { margin-left: auto; align-self: flex-start; font-size: 11px; font-weight: 700; color: #5b21b6;
       background: #f3eeff; border: 1px solid #e3d8ff; border-radius: 999px; padding: 5px 11px; white-space: nowrap; }
-    .ld-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-    .ld-action { position: relative; cursor: pointer; text-align: left; border-radius: 18px; padding: 20px 22px;
+    .ld-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .ld-action { position: relative; cursor: pointer; text-align: left; border-radius: 16px; padding: 14px 18px;
       font: inherit; transition: transform .16s ease, box-shadow .16s ease, border-color .16s ease; }
     .ld-action:hover { transform: translateY(-2px); }
     .ld-action:disabled { opacity: .55; cursor: not-allowed; transform: none; }
@@ -211,11 +211,12 @@
     .ld-action.primary:hover { box-shadow: 0 14px 34px rgba(37,99,235,.38); }
     .ld-action.secondary { border: 1.5px dashed #c7d2fe; color: #312e81; background: #f8faff; }
     .ld-action.secondary:hover { border-color: var(--ld-violet); background: #f3f0ff; }
-    .ld-action .ld-ico { display: block; font-size: 26px; margin-bottom: 8px; line-height: 1; }
-    .ld-action .ld-title { display: block; font-size: 17px; font-weight: 760; }
-    .ld-action .ld-desc { display: block; font-size: 12px; margin-top: 5px; line-height: 1.45; opacity: .82; }
-    .ld-preview-wrap { display: none; margin-top: 18px; position: relative; border-radius: 16px; overflow: hidden;
-      background: #0b0b10; aspect-ratio: 16 / 9; box-shadow: 0 10px 26px rgba(0,0,0,.18); }
+    .ld-action .ld-ico { display: block; font-size: 22px; margin-bottom: 6px; line-height: 1; }
+    .ld-action .ld-title { display: block; font-size: 15px; font-weight: 760; }
+    .ld-action .ld-desc { display: block; font-size: 11px; margin-top: 4px; line-height: 1.4; opacity: .82; }
+    /* 录制预览作为覆盖层嵌在「输入视频」播放区内，录制结束后自动让位给原片回放 */
+    .ld-preview-wrap { display: none; position: absolute; inset: 0; z-index: 4; border-radius: 0; overflow: hidden;
+      background: #0b0b10; }
     .ld-preview-wrap.show { display: block; }
     .ld-preview-wrap video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
     .ld-preview-wrap.server { background: radial-gradient(circle at 50% 42%, #2e1065 0%, #0b0b10 68%); }
@@ -232,7 +233,7 @@
       font-size: 72px; font-weight: 800; color: #fff; text-shadow: 0 4px 24px rgba(0,0,0,.55); pointer-events: none; }
     .ld-cancel { position: absolute; right: 12px; top: 12px; cursor: pointer; border: 1px solid rgba(255,255,255,.35);
       background: rgba(0,0,0,.55); color: #fff; border-radius: 999px; padding: 5px 12px; font: inherit; font-size: 12px; font-weight: 600; }
-    .ld-section { margin-top: 22px; }
+    .ld-section { margin-top: 15px; }
     .ld-section-label { font-size: 12px; font-weight: 700; color: #4b5563; margin-bottom: 9px; display: flex; align-items: center; gap: 8px; }
     .ld-section-label .ld-hint { font-weight: 400; color: #9ca3af; }
     .ld-presets { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -254,12 +255,36 @@
       border: 1px dashed #c7d2fe; border-radius: 12px; color: #4f46e5; background: #f8faff; font-size: 12px; font-weight: 650; }
     .ld-ref-label:hover { border-color: var(--ld-violet); }
     .ld-ref-name { max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #6b7280; font-weight: 400; }
-    .ld-status { display: none; margin-top: 18px; padding: 12px 15px; border-radius: 12px; background: #f5f3ff;
+    .ld-status { display: none; margin-top: 14px; padding: 11px 14px; border-radius: 12px; background: #f5f3ff;
       border: 1px solid #e3d8ff; font-size: 13px; color: #4c1d95; line-height: 1.5; }
     .ld-status.show { display: block; }
     .ld-status.err { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
     .ld-status .ld-bar { height: 5px; border-radius: 999px; background: #e5e0ff; margin-top: 9px; overflow: hidden; }
     .ld-status .ld-bar > i { display: block; height: 100%; width: 0%; border-radius: 999px; background: var(--ld-grad); transition: width .3s ease; }
+    /* 输入 / 输出双视频位常驻预留，避免加载与完成时页面跳动 */
+    .ld-stage { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 16px; }
+    .ld-pane { position: relative; border-radius: 16px; overflow: hidden; border: 1px solid #ddd6fe;
+      background: #0b0b10; box-shadow: 0 10px 28px rgba(37,99,235,.14); }
+    .ld-pane-head { display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 10px 14px; color: #fff; background: linear-gradient(135deg, rgba(124,58,237,.92), rgba(37,99,235,.92)); }
+    .ld-pane-head.alt { background: linear-gradient(135deg, rgba(37,99,235,.92), rgba(16,185,129,.88)); }
+    .ld-pane-head strong { font-size: 13px; font-weight: 700; }
+    .ld-pane-head span { font-size: 11px; opacity: .85; margin-left: 8px; font-weight: 400; }
+    .ld-result-dl { cursor: pointer; font: inherit; font-size: 12px; font-weight: 700; color: #4c1d95;
+      background: #fff; border: none; border-radius: 999px; padding: 6px 14px; white-space: nowrap; }
+    .ld-result-dl:hover { background: #f3eeff; }
+    .ld-pane-body { position: relative; aspect-ratio: 16 / 9; background: #0b0b10; }
+    .ld-pane-body video { display: block; width: 100%; height: 100%; background: #000; object-fit: contain; }
+    .ld-empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 6px; text-align: center; padding: 18px; color: #c4b5fd;
+      background: radial-gradient(circle at 50% 40%, rgba(124,58,237,.18) 0%, rgba(11,11,16,.96) 70%); }
+    .ld-empty .ld-empty-ico { font-size: 34px; line-height: 1; opacity: .9; }
+    .ld-empty strong { font-size: 14px; font-weight: 650; color: #e9d5ff; }
+    .ld-empty small { font-size: 11px; opacity: .72; line-height: 1.55; }
+    #ldInputPane:not(.has-video) #ldInputVideo { display: none; }
+    #ldInputPane.has-video #ldInputEmpty { display: none; }
+    .ld-result-wrap:not(.show) #ldResultVideo { display: none; }
+    .ld-result-wrap.show #ldResultEmpty { display: none; }
     .ld-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
       margin-top: 20px; padding-top: 16px; border-top: 1px solid #f0f0f4; }
     .ld-link { cursor: pointer; border: none; background: none; font: inherit; font-size: 12px; font-weight: 650; color: var(--ld-violet); padding: 4px 0; }
@@ -268,8 +293,13 @@
     #backToLanding { cursor: pointer; font: inherit; font-size: 12px; font-weight: 650; color: var(--ld-violet);
       background: rgba(255,255,255,.9); border: 1px solid #ddd6fe; border-radius: 999px; padding: 4px 12px; display: none; }
     #backToLanding.show { display: inline-flex; }
+    @media (max-width: 900px) {
+      .ld-card { max-width: 720px; }
+      .ld-stage { grid-template-columns: 1fr; }
+    }
     @media (max-width: 640px) {
       .ld-card { padding: 20px 18px; border-radius: 20px; }
+      .ld-stage { gap: 10px; margin-top: 14px; }
       .ld-hero h1 { font-size: 21px; }
       .ld-hero .ld-badge { display: none; }
       .ld-actions { grid-template-columns: 1fr; gap: 10px; }
@@ -286,7 +316,7 @@
       <img id="ldLogo" class="ld-logo" alt="JoyAI" />
       <div>
         <h1 id="ldTitle">JoyAI 视频换装</h1>
-        <p id="ldSubtitle" class="ld-sub">录一段 10 秒视频，或导入已有 MP4，自动换装并导出 1920×1080 成品 MP4</p>
+        <p id="ldSubtitle" class="ld-sub">录一段 5 秒视频，或导入已有 MP4，自动换装并导出 1920×1080 成品 MP4</p>
       </div>
       <span class="ld-badge">maxmax 全画质</span>
     </div>
@@ -294,7 +324,7 @@
     <div class="ld-actions">
       <button id="ldRecordBtn" type="button" class="ld-action primary">
         <span class="ld-ico">🎥</span>
-        <span id="ldRecordTitle" class="ld-title">录制 10 秒并换装</span>
+        <span id="ldRecordTitle" class="ld-title">录制 5 秒并换装</span>
         <span class="ld-desc">开启摄像头，倒计时自动录制，录完立即开始换装</span>
       </button>
       <button id="ldImportBtn" type="button" class="ld-action secondary">
@@ -303,14 +333,6 @@
         <span class="ld-desc">点击选择视频，或直接把 MP4 拖到这里</span>
       </button>
       <input id="ldVideoFile" type="file" accept="video/*" style="display:none" />
-    </div>
-
-    <div id="ldPreviewWrap" class="ld-preview-wrap">
-      <video id="ldCamera" autoplay muted playsinline></video>
-      <div id="ldSrvHint" class="ld-srv-hint">正在使用本机摄像头录制（服务端直采，无需浏览器摄像头权限）<br />录满后自动进入换装</div>
-      <span class="ld-rec-badge"><span class="ld-rec-dot"></span>录制中</span>
-      <div id="ldCountdown" class="ld-countdown">10</div>
-      <button id="ldCancelBtn" type="button" class="ld-cancel">取消</button>
     </div>
 
     <div class="ld-section">
@@ -323,6 +345,43 @@
         <textarea id="ldPrompt" class="ld-prompt" rows="2" placeholder="例如：将主角替换为参考图片中的角色。"></textarea>
         <label class="ld-ref-label" for="ldRefImage">📎 参考图 <span id="ldRefName" class="ld-ref-name"></span></label>
         <input id="ldRefImage" type="file" accept="image/*" style="display:none" />
+      </div>
+    </div>
+
+    <div class="ld-stage">
+      <div id="ldInputPane" class="ld-pane">
+        <div class="ld-pane-head alt">
+          <div><strong>📥 输入视频</strong><span id="ldInputMeta">等待录制或导入</span></div>
+        </div>
+        <div class="ld-pane-body">
+          <video id="ldInputVideo" controls playsinline loop muted></video>
+          <div id="ldInputEmpty" class="ld-empty">
+            <span class="ld-empty-ico">🎬</span>
+            <strong>原片播放区</strong>
+            <small>录制 5 秒或导入 MP4 后<br />在这里回放原始输入视频</small>
+          </div>
+          <div id="ldPreviewWrap" class="ld-preview-wrap">
+            <video id="ldCamera" autoplay muted playsinline></video>
+            <div id="ldSrvHint" class="ld-srv-hint">正在使用本机摄像头录制（服务端直采，无需浏览器摄像头权限）<br />录满后自动进入换装</div>
+            <span class="ld-rec-badge"><span class="ld-rec-dot"></span>录制中</span>
+            <div id="ldCountdown" class="ld-countdown">5</div>
+            <button id="ldCancelBtn" type="button" class="ld-cancel">取消</button>
+          </div>
+        </div>
+      </div>
+      <div id="ldResultWrap" class="ld-pane ld-result-wrap">
+        <div class="ld-pane-head">
+          <div><strong>✨ 换装成品</strong><span id="ldResultMeta">1920×1080 · 可直接播放</span></div>
+          <button id="ldResultDownload" type="button" class="ld-result-dl">⬇️ 下载 MP4</button>
+        </div>
+        <div class="ld-pane-body">
+          <video id="ldResultVideo" controls playsinline loop></video>
+          <div id="ldResultEmpty" class="ld-empty">
+            <span class="ld-empty-ico">✨</span>
+            <strong>成品播放区</strong>
+            <small>换装完成后自动播放 1920×1080 成品<br />右上角可随时下载 MP4</small>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -476,10 +535,10 @@ const SERVER_DEFAULTS = __SERVER_DEFAULTS__;
 /* Customizable front page: edit these values to rebrand the entry screen. */
 const LANDING_CONFIG = {
   title: "JoyAI 视频换装",
-  subtitle: "录一段 10 秒视频，或导入已有 MP4，自动换装并导出 1920×1080 成品 MP4",
-  recordSeconds: 10,
+  subtitle: "录一段 5 秒视频，或导入已有 MP4，自动换装并导出 1920×1080 成品 MP4",
+  recordSeconds: 5,
   autoDownload: true,
-  defaultPrompt: "将主角替换为参考图片中的角色。",
+  defaultPrompt: "将主角变成美国总统特朗普（Donald Trump）的样貌。",
   randomFun: {
     label: "🎲 随机玩法",
     prompts: [
@@ -506,15 +565,32 @@ const LANDING_CONFIG = {
     ],
   },
   presets: [
-    { key: "replace_person", label: "角色替换 · 参考图 1", group: "角色替换", presetIndex: 0 },
-    { key: "change_clothes", label: "实时换装 · 白 T 恤", group: "实时换装", title: "白T恤" },
-    { key: "change_clothes", label: "实时换装 · 皮夹克", group: "实时换装", title: "皮夹克" },
-    { key: "style", label: "风格 · 3D 动画", group: "风格演绎", title: "3D动画" },
-    { key: "face_edit", label: "外貌 · 墨镜", group: "外貌改造", title: "戴上墨镜" },
+    { key: "style", label: "风格 · 3D", group: "风格演绎", title: "3D动画" },
+    { key: "change_clothes", label: "白 T 恤", group: "实时换装", title: "白T恤" },
+    { key: "swap_hero", label: "特朗普", group: "主角变身", title: "特朗普", default: true },
+    { key: "face_edit", label: "外贸墨镜", group: "外貌改造", title: "外贸墨镜" },
   ],
 };
 let landingAutoMode = false;
 let landingKnownDuration = 0;
+let landingInputBlobUrl = null;
+function setLandingInputVideo(file) {
+  const pane = ld("ldInputPane"), vid = ld("ldInputVideo"), meta = ld("ldInputMeta");
+  if (!pane || !vid || !file) return;
+  try { vid.pause(); } catch (e) {}
+  if (landingInputBlobUrl) { try { URL.revokeObjectURL(landingInputBlobUrl); } catch (e) {} landingInputBlobUrl = null; }
+  landingInputBlobUrl = URL.createObjectURL(file);
+  vid.src = landingInputBlobUrl;
+  vid.load();
+  pane.classList.add("has-video");
+  if (meta) meta.textContent = "原片回放";
+  vid.onloadedmetadata = () => {
+    if (!meta) return;
+    const dur = Number.isFinite(vid.duration) ? vid.duration.toFixed(1) + "s · " : "";
+    meta.textContent = dur + (vid.videoWidth || "?") + "×" + (vid.videoHeight || "?");
+  };
+  vid.play().catch(() => {});
+}
 const sessionConfig = {
   ...SERVER_DEFAULTS,
   camera_fps: 24,
@@ -861,6 +937,7 @@ function stopRecordDrain() {
 }
 let startingRun = false;
 let sessionGranted = false;
+let hiSourceEnabled = false;
 let activeSessionId = null;
 let outputPlaybackTimer = null;
 let outputPlaybackIntervalMs = null;
@@ -1715,6 +1792,17 @@ async function sendCurrentVideoFrame(mediaTimeSec, generation = videoPullGenerat
   const seq = sentFrames + 1;
   const tCaptureMs = Math.round(mediaTimeSec * 1000);
   try {
+    // Extra information source: send a full-resolution copy of the same source
+    // frame so the server can restore true background pixels after the edit.
+    if (hiSourceEnabled) {
+      const hiW = Math.min(1920, Math.max(width, camera.videoWidth || width));
+      const hiH = Math.round(hiW * height / width);
+      const hiBlob = await frameBlob(hiW, hiH, 92);
+      if (generation !== videoPullGeneration || !hiBlob || ws.readyState !== WebSocket.OPEN) return false;
+      ws.send(JSON.stringify({ session_id: activeSessionId, type: "hi_frame_meta", seq }));
+      if (ws.readyState !== WebSocket.OPEN) return false;
+      ws.send(hiBlob);
+    }
     ws.send(JSON.stringify({ session_id: activeSessionId, type: "frame_meta", seq, t_capture_ms: tCaptureMs }));
     if (ws.readyState !== WebSocket.OPEN) return false;
     ws.send(blob);
@@ -1868,6 +1956,7 @@ async function start() {
       }
       if (msg.type === "session_granted") {
         sessionGranted = true;
+        hiSourceEnabled = Boolean(msg.hi_source);
         setSendBusy(true, t("busy_starting"));
         showOutputStart(true, t("busy_starting"));
         beginSession();
@@ -2213,6 +2302,7 @@ const PROMPT_GROUPS = [
     key: "face_edit",
     label: "外貌改造", label_en: "Look Edit",
     cases: [
+      { title: "外贸墨镜", title_en: "Export Shades", desc: "戴一副欧美外贸款黑色宽边方框墨镜", desc_en: "Add bold black square-frame sunglasses", text: "给主角戴上一副欧美外贸款黑色宽边方框太阳镜，深色反光镜片，镜框厚实有质感，自然架在鼻梁与耳朵上。", text_en: "Put a pair of bold black square-frame sunglasses with dark reflective lenses and a thick, solid frame on the subject, resting naturally on the nose bridge and ears." },
       { title: "戴上墨镜", title_en: "Sunglasses", desc: "戴一副粉色飞行员墨镜", desc_en: "Add pink aviator sunglasses", text: "给主角添加一副粉色飞行员墨镜架在鼻梁上。", text_en: "Add a pair of pink aviator sunglasses resting on the bridge of the subject's nose." },
       { title: "戴口罩", title_en: "Face Mask", desc: "脸上戴一个医用口罩", desc_en: "Add a medical face mask", text: "给主角的脸上戴一个医用口罩。", text_en: "Put a medical face mask on the subject's face." },
       { title: "加耳环", title_en: "Earrings", desc: "双耳加一对金色圆环耳环", desc_en: "Add a pair of gold hoop earrings", text: "给主角的双耳耳垂添加一对抛光金色圆环耳环。", text_en: "Add a pair of polished gold hoop earrings to the subject's earlobes." },
@@ -2726,14 +2816,35 @@ function clearResultVideo() {
     outputResult.style.display = "none";
   }
   if (resultBlobUrl) { try { URL.revokeObjectURL(resultBlobUrl); } catch (e) {} resultBlobUrl = null; }
+  hideLandingResult();
 }
 function showResultVideo(url) {
+  // In-page playback on the simple landing page (advanced UI is hidden there).
+  const ldWrap = typeof ld === "function" ? ld("ldResultWrap") : null;
+  const ldVid = typeof ld === "function" ? ld("ldResultVideo") : null;
+  if (ldWrap && ldVid) {
+    try { ldVid.pause(); } catch (e) {}
+    ldVid.src = url;
+    ldVid.load();
+    ldWrap.classList.add("show");
+    ldVid.play().catch(() => {});
+  }
   if (!outputResult) return;
   outputResult.src = url;
   outputResult.style.display = "";
   if (outputWaitOverlay) outputWaitOverlay.style.display = "none";
   if (outputIdleOverlay) outputIdleOverlay.style.display = "none";
   outputResult.play().catch(() => {});
+}
+function hideLandingResult() {
+  const ldWrap = typeof ld === "function" ? ld("ldResultWrap") : null;
+  const ldVid = typeof ld === "function" ? ld("ldResultVideo") : null;
+  if (ldVid) {
+    try { ldVid.pause(); } catch (e) {}
+    ldVid.removeAttribute("src");
+    ldVid.load();
+  }
+  if (ldWrap) ldWrap.classList.remove("show");
 }
 function triggerBrowserDownload(url, filename) {
   const a = document.createElement("a");
@@ -2777,10 +2888,10 @@ async function fetchAndShowResult() {
       }
       if (landingRandomMode && LANDING_CONFIG.randomFun) {
         rollLandingRandom({ keepStatus: true });
-        landingStatus("✨ 换装完成，成品 MP4 已自动下载；🎲 下一组随机已就绪（人物 #" +
+        landingStatus("✨ 换装完成，成品已在上方播放，MP4 也已下载；🎲 下一组随机已就绪（人物 #" +
           (landingRandomCurrent ? landingRandomCurrent.personNo : "") + "），直接再录制或导入即可", 100);
       } else {
-        landingStatus("✨ 换装完成，成品 MP4 已自动下载；可继续录制或导入新视频", 100);
+        landingStatus("✨ 换装完成，成品已在上方播放，MP4 也已下载；可点「下载 MP4」再次保存", 100);
       }
     }
   } catch (err) {
@@ -2822,6 +2933,24 @@ if (downloadBubble) {
   downloadBubble.addEventListener("click", () => {
     fetchAndSaveRecording();
   });
+}
+{
+  const ldDl = document.getElementById("ldResultDownload");
+  const ldVid = document.getElementById("ldResultVideo");
+  const ldMeta = document.getElementById("ldResultMeta");
+  if (ldVid && ldMeta) {
+    ldVid.addEventListener("loadedmetadata", () => {
+      if (ldVid.videoWidth && ldVid.videoHeight) {
+        ldMeta.textContent = ldVid.videoWidth + "×" + ldVid.videoHeight + " · 可直接播放";
+      }
+    });
+  }
+  if (ldDl) {
+    ldDl.addEventListener("click", () => {
+      if (resultBlobUrl) triggerBrowserDownload(resultBlobUrl, "joyai_tryon_" + Date.now() + ".mp4");
+      else fetchAndSaveRecording();
+    });
+  }
 }
 if (startCameraBtn) {
   startCameraBtn.addEventListener("click", () => {
@@ -3261,7 +3390,7 @@ function recordViaServerCamera(sec, recBtn) {
 function startLandingRecording() {
   const recBtn = ld("ldRecordBtn");
   if (!recBtn || recBtn.disabled) return;
-  const sec = Math.max(1, Number(LANDING_CONFIG.recordSeconds) || 10);
+  const sec = Math.max(1, Number(LANDING_CONFIG.recordSeconds) || 5);
   const mime = pickRecorderMime();
   recBtn.disabled = true;
   landingCancel = false;
@@ -3341,6 +3470,7 @@ function applyLandingCase(item, btn) {
 }
 async function runLandingJob(file, knownSec) {
   if (!file) return;
+  setLandingInputVideo(file);
   if (landingRandomMode && landingRandomReady) {
     try { await landingRandomReady; } catch (e) {}
   }
@@ -3394,7 +3524,7 @@ function initLanding() {
   if (icon && ld("ldLogo")) ld("ldLogo").src = icon.href;
   if (ld("ldTitle")) ld("ldTitle").textContent = LANDING_CONFIG.title;
   if (ld("ldSubtitle")) ld("ldSubtitle").textContent = LANDING_CONFIG.subtitle;
-  if (ld("ldRecordTitle")) ld("ldRecordTitle").textContent = "录制 " + (LANDING_CONFIG.recordSeconds || 10) + " 秒并换装";
+  if (ld("ldRecordTitle")) ld("ldRecordTitle").textContent = "录制 " + (LANDING_CONFIG.recordSeconds || 5) + " 秒并换装";
   if (ld("ldPrompt")) ld("ldPrompt").value = LANDING_CONFIG.defaultPrompt;
 
   const presets = ld("ldPresets");
@@ -3419,7 +3549,8 @@ function initLanding() {
       if (!item) continue;
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "ld-preset" + ((item.ref || item.ref_url) ? " has-ref" : "");
+      btn.className = "ld-preset" + ((item.ref || item.ref_url) ? " has-ref" : "") + (p.default ? " on" : "");
+      if (p.default && ld("ldPrompt")) ld("ldPrompt").value = sceneField(item, "text");
       btn.textContent = p.label;
       btn.addEventListener("click", () => applyLandingCase(item, btn));
       presets.appendChild(btn);

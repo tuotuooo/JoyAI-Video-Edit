@@ -2,16 +2,16 @@
   <img src="joyai-compat/assets/joyai_gradient_logo_64.png" alt="JoyAI-Video-Edit" width="96" />
 </p>
 
-# JoyAI-Video-Edit（v1.0-maxmax）
+# JoyAI-Video-Edit（v1.1-maxmax）
 
-全 bf16、全输出、无量化、无虚影的实时视频角色替换服务。动态逐帧走无损调度，静止画面走帧缓存 + 渐进高保真，画质不降。
+全 bf16、全输出、无量化、无虚影的实时视频角色替换服务。动态逐帧走无损调度，静止画面走帧缓存 + 渐进高保真，画质不降；离线成品再经三模型链路升至 1920×1080。
 
-- **画质档位**：生成 624×360 / 2 步 / 全 bf16 DiT / 精确 KV store / 无 FP8 / 无局部合成 → 2× bicubic 至 1248×720，MJPEG q95；静态缓存命中后升级 fp32 bicubic + 限幅细节 + q98；**MP4 离线档 `JOYOMNI_OFFLINE_HQ=2`**（仅 `source=file`）：每帧 fp32 2× bicubic + 无光晕限幅细节 + 限幅 USM/人脸 ROI，输出 crf8 近无损 MP4，实时摄像头模式完全不变
+- **画质档位**：实时生成 624×360 / 2 步 / 全 bf16 DiT / 精确 KV store / 无 FP8 / 无局部合成 → 2× bicubic 至 1248×720，MJPEG q95；静态缓存命中后升级 fp32 bicubic + 限幅细节 + q98；**MP4 离线档 `JOYOMNI_OFFLINE_HQ=2`**（仅 `source=file`）：`4x-UltraSharp` 4× 超分 → 抗锯齿降采样 **1920×1080** → `GFPGAN v1.4` 人脸修复 → 原片高清帧差分回注（`JOYOMNI_HI_REF=1`），H.264 crf8 近无损输出；实时摄像头模式完全不变
 - **实测帧率**：动态 **8.4–9.3 fps**（GPU 算力上限），静止 **约 25 fps**（上行 24 fps 封顶）
 - **导入视频编辑**：支持上传 MP4 编辑并下载 MP4（`record_enabled: true`）
 - **桌面一键启动**：渐变色 logo exe（`releases/JoyAI-Video-Edit.exe`）
 - **简洁首页取代原界面（原页面完整保留）**：`/` 为默认简洁前置页，录制 / 导入 / 逐帧进度 / 自动下载 MP4 **全程留在简洁页**完成，不显示任何复杂设置；`/advanced` 为原完整实时编辑页面，通过前置页脚「⚙️ 进入高级实时编辑 →」进入、顶栏「🏠 前置页」返回（返回时自动释放摄像头）
-  - 点击「录制 10 秒并换装」或「手动导入 MP4」自动完成换装并下载成品 MP4；可选换装预设/参考图/自定义指令，文案与录制时长集中在 `joyai-research/repo/deploy/static/index.html` 顶部的 `LANDING_CONFIG`
+  - 点击「录制 5 秒并换装」或「手动导入 MP4」自动完成换装并下载 MP4；换装设定仅保留「风格 · 3D」「白 T 恤」「特朗普」「外贸墨镜」四项且默认特朗普，另支持「🎲 随机玩法」/参考图/自定义指令；页面预留输入/输出双 16:9 播放位（原片回放 + 页内成品播放 + 下载按钮），文案与录制时长集中在 `static/index.html` 顶部的 `LANDING_CONFIG`
   - **双路摄像头录制**：浏览器允许摄像头时用 `getUserMedia` + `MediaRecorder` 本地录制；在内嵌预览面板/权限受限时自动回退到服务端 DirectShow 直采（`/api/camera/record`，PyAV libx264 MP4），无需浏览器授权；页脚「🌐 在系统浏览器中打开」可一键拉起 Chrome/Edge 用本地预览录制
 
 ---
@@ -24,14 +24,14 @@
 
 1. **等效 GPU**：NVIDIA RTX Spark N1X / `sm_121`、CUDA 13.4 可用，显存与算力接近量级（加显存不提帧率）
 2. **ARM64 Python 环境**：win_arm64 的 `torch / torchvision / av / numpy / pillow` 不在 PyPI；推荐安装同版本 **ComfyUI Windows ARM64 portable**，直接复用其 `python_embeded\python.exe`（约 4.1 GB）；精确依赖见 [requirements.txt](requirements.txt)
-3. **模型权重**：约 53 GB（`--skip-qwen`）或 73 GB（全量），由脚本从 hf-mirror 自动下载并校验；YuNet 人脸模型 232 KB 已随仓库提供，不用下载
+3. **模型权重**：约 53.5 GB（`--skip-qwen`）或 73.5 GB（全量），由脚本从 hf-mirror 自动下载并校验；含 `4x-UltraSharp.pth`（67 MB）与 `GFPGANv1.4.pth`（332 MB）两个离线画质模型；YuNet 人脸模型 232 KB 已随仓库提供，不用下载
 
 所有命令前请清空代理变量，否则 hf-mirror / localhost 会报 502：
 `env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy`
 
 ### 四步启动
 
-假设已解压发布包（`releases/JoyAI-Video-Edit-v1.0-maxmax.zip`）或 `git clone` 到 `<ROOT>`，且 `<PYTHON_EXE>` 指向你的 ARM64 embedded Python：
+假设已解压发布包（`releases/JoyAI-Video-Edit-v1.1-maxmax.zip`）或 `git clone` 到 `<ROOT>`，且 `<PYTHON_EXE>` 指向你的 ARM64 embedded Python：
 
 ```bash
 # 1) 环境自检（不下载；首次提示 DiT / VAE / MiMo MISSING 属正常）
@@ -51,7 +51,7 @@ cd <ROOT>/joyai-compat
 或直接双击 `releases/JoyAI-Video-Edit.exe`。新机器路径不同时，在 exe 同目录放 `joyai.env`：
 
 ```ini
-JOYAI_PROJECT_ROOT=D:\apps\JoyAI-Video-Edit-v1.0-maxmax
+JOYAI_PROJECT_ROOT=D:\apps\JoyAI-Video-Edit-v1.1-maxmax
 JOYAI_PYTHON=D:\apps\ComfyUI_windows_portable\python_embeded\python.exe
 JOYOMNI_PROFILE=maxmax
 ```
@@ -117,7 +117,7 @@ python joyai-compat/bench_ws.py --fps 30 --seconds 20 --warmup 2 --jitter 2
 | 路径 | 说明 |
 |---|---|
 | `releases/JoyAI-Video-Edit.exe` | 渐变色 logo 桌面一键启动器（8,235,203 B，SHA256 `2b1cc95e4def8b9e0a497534e7f26c570aa7ace0a1ada6fb42acdbe10c20775b`） |
-| `releases/JoyAI-Video-Edit-v1.0-maxmax.zip` | 完整源码 / 文档 / exe / 证据图归档（校验和见 `releases/SHA256SUMS.txt`） |
+| `releases/JoyAI-Video-Edit-v1.1-maxmax.zip` | 完整源码 / 文档 / exe / 证据图归档（校验和见 `releases/SHA256SUMS.txt`） |
 | `releases/SHA256SUMS.txt` | 以上成品校验和 |
 | [BACKUP.md](BACKUP.md) | U 盘离线备份清单（权重/环境/成品路径、体积、拷贝与恢复步骤） |
 | [DEPLOY.md](DEPLOY.md) | 从零复刻部署指南与验收清单 |

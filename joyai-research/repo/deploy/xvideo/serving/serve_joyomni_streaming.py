@@ -866,7 +866,7 @@ def create_app(args: argparse.Namespace) -> FastAPI:
         return JSONResponse({"available": any(d["ok"] for d in devices), "devices": devices})
 
     @app.get("/api/camera/record")
-    async def camera_record(seconds: int = 10, camera: int = 0):
+    async def camera_record(seconds: int = 5, camera: int = 0):
         if not app.state.camera_lock.acquire(blocking=False):
             raise HTTPException(status_code=409, detail="已有摄像头录制任务在进行中")
         fd, path = tempfile.mkstemp(prefix="joyai_cam_", suffix=".mp4")
@@ -1641,7 +1641,10 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                     await asyncio.wait_for(gate.wait(ticket), timeout=2.0)
                 except asyncio.TimeoutError:
                     pass
-            await _send_json({"type": "session_granted"})
+            await _send_json({
+                "type": "session_granted",
+                "hi_source": os.environ.get("JOYOMNI_HI_REF", "0") == "1",
+            })
 
             app.state.ws_debug = ws_debug
 
@@ -1694,6 +1697,8 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                         session_id = str(payload.get("session_id") or uuid.uuid4().hex)
                         frames_in = frames_out = edit_frames = completed_frames = last_frames_out = 0
                         next_frame_meta = None
+                        next_hi_seq = None
+                        hi_frame_cache = {}
                         ws_debug.update(frames_in=0, frames_out=0, output_bytes=0, chunk_results_sent=0,
                                         frames_dropped_backpressure=0, session_id=session_id)
                         raw_session_prompt = str(payload.get("prompt", args.prompt))
@@ -1706,6 +1711,9 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                         kv_reset_frames = max(0, int(payload.get("kv_reset_frames", args.kv_reset_frames)))
                         output_quality = max(1, min(100, int(payload.get("output_quality", output_quality))))
                         lossless_mode = str(payload.get("source", "")) == "file"
+                        hi_source_enabled = lossless_mode and os.environ.get("JOYOMNI_HI_REF", "0") == "1"
+                        if hi_source_enabled:
+                            print("#####[HI-REF] waiting for auxiliary full-resolution source frames", flush=True)
                         _up_allow = args.uplink_codec == "auto" and not lossless_mode
                         _dn_allow = args.downlink_codec == "auto" and not lossless_mode
                         output_codec = "h264" if payload.get("output_codec", "h264") == "h264" and _dn_allow else "mjpeg"
@@ -1822,6 +1830,7 @@ def create_app(args: argparse.Namespace) -> FastAPI:
 
                         print("#####[RESTART] creating new session", flush=True)
                         session = _create_session()
+                        session.hi_frame_cache = hi_frame_cache if hi_source_enabled else {}
                         print("#####[RESTART] new session created; sending 'started'", flush=True)
                         app.state.active_session = session
                         frames_since_session_reset = 0
@@ -1902,6 +1911,10 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                             "seq": int(payload.get("seq", frames_in + 1)),
                             "t_capture_ms": float(payload.get("t_capture_ms", time.time() * 1000.0)),
                         }
+                    elif msg_type == "hi_frame_meta":
+                        if hi_source_enabled:
+                            next_hi_seq = int(payload.get("seq", -1))
+                        continue
                     elif msg_type == "ack":
                         _recv = payload.get("recv")
                         if _recv is not None:
@@ -1970,6 +1983,14 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                     continue
 
                 frame_bytes = message["bytes"]
+                if next_hi_seq is not None:
+                    _hi_seq = next_hi_seq
+                    next_hi_seq = None
+                    last_activity = time.monotonic()
+                    if len(hi_frame_cache) > 512:
+                        hi_frame_cache.clear()
+                    hi_frame_cache[_hi_seq] = frame_bytes
+                    continue
                 frames_in += 1
                 last_activity = time.monotonic()
                 ws_debug["frames_in"] = frames_in

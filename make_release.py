@@ -15,11 +15,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT / "dist"
 EXE = Path(r"C:\Users\asus\Desktop\JoyAI-Video-Edit.exe")
-NAME = "JoyAI-Video-Edit-v1.0-maxmax"
+NAME = "JoyAI-Video-Edit-v1.1-maxmax"
 EVIDENCE = [
     "joyai-compat/qprobe_bounded_usm_ab.png",
     "joyai-compat/static_hifi_ab.png",
     "joyai-compat/frame_cache_ab.png",
+    "joyai-compat/hq_ab/face_restore/before_after_face.png",
+    "joyai-compat/hq_ab/hi_ref_e2e/before_after_half.png",
+    "joyai-compat/hq_ab/hi_ref/before_after_half.png",
 ]
 
 

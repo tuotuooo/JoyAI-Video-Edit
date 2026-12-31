@@ -216,6 +216,7 @@ class _ChunkJob:
     frozen_anchor_id: int | None = None
     valid_count: int | None = None
     face_prior: tuple[float, float, float] | None = None
+    hi_frames: list[Image.Image] | None = None
 
 @dataclass
 class _EncodedChunk:
@@ -1792,6 +1793,24 @@ class JoyOmniV2VStreamingSession:
         chunk_idx = self.chunk_idx
 
         frozen_anchor_id = self._update_static_anchor(chunk_idx, source_frames)
+        _hi_cache = getattr(self, "hi_frame_cache", None)
+        _hi_frames = None
+        if _hi_cache:
+            import io as _io
+            _hi_frames = []
+            for _m in source_metas:
+                _raw = _hi_cache.get(_m.get("seq"))
+                if isinstance(_raw, Image.Image):
+                    _hi_frames.append(_raw)
+                elif isinstance(_raw, (bytes, bytearray)):
+                    try:
+                        _hi_frames.append(Image.open(_io.BytesIO(_raw)).convert("RGB"))
+                    except Exception:
+                        _hi_frames.append(None)
+                else:
+                    _hi_frames.append(None)
+            if not any(_im is not None for _im in _hi_frames):
+                _hi_frames = None
         job = _ChunkJob(
             chunk_idx=chunk_idx,
             source_frames=source_frames,
@@ -1801,6 +1820,7 @@ class JoyOmniV2VStreamingSession:
             frozen_anchor_id=frozen_anchor_id,
             valid_count=valid_count,
             face_prior=getattr(self, "face_prior", None),
+            hi_frames=_hi_frames,
         )
         self._set_debug_state("submit", "put_encode", chunk_idx)
 
@@ -2060,6 +2080,7 @@ class JoyOmniV2VStreamingSession:
                         chunk_idx=decoded.job.chunk_idx,
                         source_frames=decoded.job.source_frames,
                         face_prior=decoded.job.face_prior,
+                        hi_frames=decoded.job.hi_frames,
                     )
                     if self.static_hifi_enabled and self.frame_cache_enabled:
                         _anchor_pixels = decoded.decoded_pixels.detach().clone()
@@ -2645,6 +2666,7 @@ class JoyOmniV2VStreamingSession:
         source_frames: list[Image.Image] | None = None,
         face_prior: tuple[float, float, float] | None = None,
         static_hifi: bool = False,
+        hi_frames: list[Image.Image | None] | None = None,
     ) -> list[bytes]:
         post_device = self.postprocess_device
         # Optional one-shot diagnostic dump of the raw VAE-decoded frame
@@ -2740,6 +2762,27 @@ class JoyOmniV2VStreamingSession:
                     )
                 except Exception as exc:  # noqa: BLE001
                     print(f"#####[FACE-RESTORE] stage failed: {exc!r}", flush=True)
+            # Additional information source: full-resolution source frames.
+            # Restore true source background pixels wherever the edit did not
+            # alter the scene, keeping the generated character + face intact.
+            if os.environ.get("JOYOMNI_HI_REF", "0") == "1" and hi_frames:
+                try:
+                    from .hi_ref import apply_hi_ref
+                    _valid_hi = [_im for _im in hi_frames if _im is not None]
+                    if len(_valid_hi) == frames_chw.shape[0]:
+                        _t_hi = time.perf_counter()
+                        frames_chw, _ = apply_hi_ref(
+                            frames_chw,
+                            _valid_hi,
+                            face_prior=face_prior,
+                            strength=float(os.environ.get("JOYOMNI_HI_REF_STRENGTH", "1.0") or 1.0),
+                        )
+                        if profile is not None:
+                            profile["hi_ref_s"] = float(profile.get("hi_ref_s", 0.0)) + (
+                                time.perf_counter() - _t_hi
+                            )
+                except Exception as exc:  # noqa: BLE001
+                    print(f"#####[HI-REF] stage failed: {exc!r}", flush=True)
         elif static_hifi and _post_scale > 1:
             # Static-only highest-fidelity path (zero extra DiT/VAE compute):
             # fp32 bicubic enlargement (no fp16 rounding) + halo-free clamped

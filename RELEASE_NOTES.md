@@ -1,7 +1,7 @@
-# JoyAI-Video-Edit — v1.0-maxmax 发布说明
+# JoyAI-Video-Edit — v1.1-maxmax 发布说明
 
 **一句话**：全 bf16、全输出、无量化、无虚影的实时视频角色替换服务，配渐变色 logo 桌面一键启动器；
-动态靠无损调度与帧缓存，静态靠缓存命中 + 渐进高保真，画质不降。
+动态靠无损调度与帧缓存，静态靠缓存命中 + 渐进高保真，离线成品经「4x-UltraSharp 超分 + GFPGAN 人脸修复 + 原片高清帧回注」三模型升至 1920×1080，简洁首页常驻输入/输出双视频位。
 
 ## 交付物清单
 
@@ -46,15 +46,24 @@
 - **配置**：`JOYOMNI_FACE_RESTORE=1`（默认开）/`0` 关闭；`JOYOMNI_FACE_RESTORE_MODEL=gfpgan`；`JOYOMNI_FACE_RESTORE_STRENGTH=1.0`（0–1 混合强度，蒙版回贴比例）；权重缺失或该帧未检测到人脸时自动原样透传
 - **已知待调**：GFPGAN 皮肤偏细腻、局部边缘偶有轻微"换脸感"，下一步可按反馈调混合强度、色彩匹配与时序稳定
 
+## 增加信息源：原片高清帧旁路（HI-REF，2026-12-30）
+
+- **问题根因**：DiT 只看 624×360 缩略帧，前端在送帧前把原片（常为 1080p）直接缩掉；超分与 GFPGAN 再怎么强化，也只能在"已经丢失的背景与几何信息"上做补全，天花板受限于输入信息量，且 DiT 重绘背景时会出现天花板线条扭曲、灯具周围伪影
+- **方案**：服务端在 `session_granted` 广播 `hi_source`；启用时前端对 `source=file` 每帧额外发送一路全分辨率 JPEG（最长边 ≤1920、q92），以 `hi_frame_meta`/二进制附加帧上行，按 `seq` 与低清帧严格对齐；后处理新增 `serving/hi_ref.py`，在超分 + GFPGAN 之后用「生成帧 vs 原片高清帧」的平滑差分掩膜，把未改动区域的**真实原片像素**直接回注，改动区域仍保留生成角色；另外强制保护 YuNet 人脸框，避免原人物面部渗漏造成重影
+- **效果**：同一 17 帧端到端实测，背景扭曲线条与虚假暗斑被消除，角色与面部零变化、无虚影；输出 1920×1080 MP4，finalize 25.97 s（无 HI-REF 为 23.13 s，约 +0.16 s/帧）。真实 1080p 原片下背景细节也一并回到原始清晰度；对照图 `joyai-compat/hq_ab/hi_ref/before_after_half.png`、`joyai-compat/hq_ab/hi_ref_e2e/before_after_half.png`
+- **配置**：`JOYOMNI_HI_REF=1`（默认开）/`0` 关闭；`JOYOMNI_HI_REF_STRENGTH=1.0`（0–1 回注强度）。仅离线 `source=file` 生效，实时摄像头不发送附加帧、帧率不受影响
+- **后续可加的信息源**：多帧时序上下文（前后帧联合修复，抑制闪烁）、多张参考图（正视/侧视/表情，提高身份保真）、场景光照/色温统计（让人脸更贴合环境）
+
 ## 简洁首页（默认 `/`）与高级原页面（`/advanced`）
 
 - **双视图路由**：`/` 为独立简洁首页，`body.landing-mode` 隐藏原页面所有顶层 UI（顶栏 / stage / cmdbar / lightbox），录制→逐帧进度→自动下载全程留在简洁页，不跳到复杂设置；`/advanced` 完整保留原实时编辑界面，通过 `history.pushState` / `popstate` 切换，刷新与前进后退均保持视图；返回简洁页时自动停止高级模式摄像头流，避免占用服务端 DirectShow 录制
 - 打开 `http://127.0.0.1:8081/` 看到渐变风格简洁首页，支持：
-  1. **录制 10 秒（双路回退）**：浏览器有权限时走 `getUserMedia` + `MediaRecorder`（优先 MP4，回退 WebM，约束逐级降级）；内嵌预览面板或权限被拒时自动切换服务端 DirectShow 直采 `/api/camera/record`（PyAV libx264 H.264 MP4，实测 10s/240 帧/2.22 MB），不依赖浏览器摄像头权限。倒计时自动录制，录完即以 `source=file` 送帧换装并自动下载成品 MP4；页脚「🌐 在系统浏览器中打开」调 `/open-browser` 一键切到默认浏览器
+  1. **录制 5 秒（双路回退）**：浏览器有权限时走 `getUserMedia` + `MediaRecorder`（优先 MP4，回退 WebM，约束逐级降级）；内嵌预览面板或权限被拒时自动切换服务端 DirectShow 直采 `/api/camera/record`（PyAV libx264 H.264 MP4），不依赖浏览器摄像头权限。倒计时自动录制，录完即以 `source=file` 送帧换装并自动下载成品 MP4；页脚「🌐 在系统浏览器中打开」调 `/open-browser` 一键切到默认浏览器。`LANDING_CONFIG.recordSeconds` 与服务端口径均为 5 秒
   2. **手动导入 MP4**：点击选择或拖拽视频文件，同样自动开始换装并下载
-  3. **换装设定**：固定预设（角色替换 / 实时换装 · 白 T 恤 / 皮夹克 / 风格 · 3D 动画 / 外貌 · 墨镜）、自定义提示词、参考图上传；页脚「⚙️ 进入高级实时编辑 →」进入 `/advanced` 原页面，顶栏「🏠 前置页」返回 `/`
+  3. **换装设定（仅保留 4 项，默认特朗普）**：`LANDING_CONFIG.presets` 依次为「风格 · 3D」「白 T 恤」「特朗普」「外贸墨镜」（`外贸墨镜` 为 `PROMPT_GROUPS.face_edit` 新增的欧美外贸款黑色宽边方框太阳镜 case）；「特朗普」带 `default: true`，页面打开即默认高亮并预填 `将主角变成美国总统特朗普（Donald Trump）的样貌。`，无需点选即可录制/导入换装；另保留自定义提示词与参考图上传。高级页 `/advanced` 的原有完整预设不受影响
   4. **🎲 随机玩法（趣味）**：`LANDING_CONFIG.randomFun` 内置 20 条人物替换向提示词池，点击即从 36 张参考人物里随机抽 1 人 + 随机抽 1 条提示词并自动加载参考图；每次完成一次换装后自动再抽下一组，所见即所用；手动改提示词、上传参考图或点固定预设会退出随机模式。换装 demo 预设本身保持固定不变
 - 复用既有链路：`handleVideoFileChange` → `loadVideoFile` → `send()` → `source=file` 逐帧送 → `finalize_recording` → `/download_last`
+- **输入 / 输出双视频位常驻预留（2026-12-31 重排）**：`.ld-stage` 双栏 16:9 对照布局（卡片加宽至 1120px，≤900px 自动单列堆叠），左「📥 输入视频」`#ldInputPane`（`#ldInputVideo` 回放录制/导入的原片，空态提示；录制时 `#ldPreviewWrap` 作为覆盖层显示摄像头预览/倒计时/取消，录完自动让位给原片回放），右「✨ 换装成品」`#ldResultWrap`（`#ldResultVideo` 播放 1080p 成品 + 「⬇️ 下载 MP4」，空态常驻占位）；两个播放位从打开页面起即固定占好位置，加载与完成不再引起布局跳动。状态条移至双视频区下方；原有自动下载与下载气泡全部保留
 - 自定义入口：`joyai-research/repo/deploy/static/index.html` 脚本顶部的 `LANDING_CONFIG`（标题、副标题、录制秒数、默认指令、预设列表、自动下载开关）
 
 ## MP4 离线画质档 `JOYOMNI_OFFLINE_HQ=2`（仅 `source=file`）
